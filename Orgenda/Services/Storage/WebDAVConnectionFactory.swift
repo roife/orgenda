@@ -14,8 +14,7 @@ enum WebDAVConnectionFactory {
         let credential = StorageCredential(username: configuration.username, password: configuration.password)
         let backend = makeBackend(root: root, credential: credential)
         // Only setup may create a missing root. An existing connection never does.
-        try await backend.ensureRootDuringSetup()
-        try await backend.verifyWritable()
+        try await backend.verifyWritable(createRootIfMissing: true)
         try StorageKeychain.write(credential, key: key)
         let connection = StorageConnection(provider: .webDAV, displayName: root.host ?? "WebDAV",
                                            accountID: configuration.username,

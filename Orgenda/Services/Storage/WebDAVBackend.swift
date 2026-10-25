@@ -114,6 +114,16 @@ actor WebDAVBackend: RemoteWorkspaceBackend {
     }
 
     func upload(path: String, data: Data, existing: RemoteFile?) async throws -> RemoteFile {
+        if let revision = try await write(path: path, data: data, existing: existing) {
+            return RemoteFile(id: path, path: path, isDirectory: false, revision: revision, size: Int64(data.count))
+        }
+        // Do not claim success if another writer won immediately after our PUT.
+        let downloaded = try await download(.init(id: path, path: path, isDirectory: false), maxBytes: max(data.count, 1))
+        guard downloaded.data == data else { throw StorageError.conflict(path) }
+        return downloaded.file
+    }
+
+    private func write(path: String, data: Data, existing: RemoteFile?) async throws -> String? {
         try StorageError.validate(path: path)
         if existing == nil && isNutstore {
             try await createWithoutReplacing(path: path, data: data)
@@ -127,14 +137,9 @@ actor WebDAVBackend: RemoteWorkspaceBackend {
             let response = try await send("PUT", path: path, headers: headers, body: data).checked(path: path)
             // A strong response ETag identifies the representation the server
             // stored. Later external edits remain protected by the next If-Match.
-            if let revision = StorageHTTP.strongETag(response.headers["etag"]) {
-                return RemoteFile(id: path, path: path, isDirectory: false, revision: revision, size: Int64(data.count))
-            }
+            return StorageHTTP.strongETag(response.headers["etag"])
         }
-        // Do not claim success if another writer won immediately after our PUT.
-        let downloaded = try await download(.init(id: path, path: path, isDirectory: false), maxBytes: max(data.count, 1))
-        guard downloaded.data == data else { throw StorageError.conflict(path) }
-        return downloaded.file
+        return nil
     }
 
     private func createWithoutReplacing(path: String, data: Data) async throws {
@@ -191,60 +196,83 @@ actor WebDAVBackend: RemoteWorkspaceBackend {
 
     /// The connection is not accepted until create-only, conditional replacement,
     /// stale rejection and cleanup have all been exercised on our own probe file.
-    func verifyWritable() async throws {
-        let root = try await metadata("")
-        guard root.isDirectory else { throw StorageError.rootUnavailable }
+    func verifyWritable(createRootIfMissing: Bool = false) async throws {
+        let root = try await properties(path: "", depth: 0, createRootIfMissing: createRootIfMissing)
+        guard root.count == 1, root[0].path.isEmpty, root[0].isDirectory else { throw StorageError.rootUnavailable }
         let path = ".orgenda-probe-" + UUID().uuidString.lowercased()
         let original = Data("Orgenda connection check".utf8)
         do {
-            let file = try await upload(path: path, data: original, existing: nil)
+            let file = try await writeProbe(path: path, data: original, existing: nil)
             guard let etag = conditionalETag(file.revision) else { throw StorageError.invalidResponse }
             do {
-                _ = try await upload(path: path, data: Data("unexpected".utf8), existing: nil)
+                _ = try await write(path: path, data: Data("unexpected".utf8), existing: nil)
                 throw StorageError.unsupported(String(localized: "This WebDAV server does not enforce create-only writes."))
             } catch StorageError.conflict(let conflicted) where conflicted == path {
                 // The same create path used by real uploads must refuse replacement.
             }
-            let updated = try await upload(path: path, data: Data("Verified".utf8), existing: file)
-            guard updated.revision != etag else {
-                throw StorageError.unsupported(String(localized: "This WebDAV server does not reject conflicting changes."))
-            }
+            let updatedRevision = try await write(path: path, data: Data("Verified".utf8), existing: file)
             let oldVersion = try await send("PUT", path: path, headers: ["If-Match": etag], body: original)
             guard oldVersion.status == 412 else {
                 throw StorageError.unsupported(String(localized: "This WebDAV server does not reject conflicting changes."))
             }
-            let verified = try await download(updated, maxBytes: 1024)
-            guard verified.data == Data("Verified".utf8) else { throw StorageError.invalidResponse }
-            try await deleteTemporaryFile(path)
+            // One read after stale rejection verifies both the replacement and
+            // the rejected write, including servers that omit the PUT ETag.
+            let verified = try await readProbe(path: path, data: Data("Verified".utf8), revision: updatedRevision)
+            guard let updatedETag = conditionalETag(verified.revision), updatedETag != etag else {
+                throw StorageError.unsupported(String(localized: "This WebDAV server does not reject conflicting changes."))
+            }
+            try await deleteTemporaryFile(path, revision: updatedETag)
         } catch {
             try? await deleteTemporaryFile(path)
             throw error
         }
     }
 
-    private func deleteTemporaryFile(_ path: String) async throws {
-        // This private method only receives our own unique probe/upload paths.
-        let file = try await metadata(path)
-        var headers: [String: String] = [:]
-        if let etag = conditionalETag(file.revision) { headers["If-Match"] = etag }
-        _ = try await send("DELETE", path: path, headers: headers).checked(path: path)
+    private func writeProbe(path: String, data: Data, existing: RemoteFile?) async throws -> RemoteFile {
+        if let revision = try await write(path: path, data: data, existing: existing) {
+            return RemoteFile(id: path, path: path, isDirectory: false, revision: revision, size: Int64(data.count))
+        }
+        return try await readProbe(path: path, data: data)
     }
 
-    func ensureRootDuringSetup() async throws {
-        let response = try await send("PROPFIND", path: "", headers: ["Depth": "0"], body: Self.propertyBody)
-        if response.status == 404 {
-            _ = try await send("MKCOL", path: "").checked()
-        } else { _ = try response.checked() }
+    private func readProbe(path: String, data: Data, revision: String? = nil) async throws -> RemoteFile {
+        // The probe is our own unique file. GET provides both its bytes and
+        // version without the general download's before/after metadata reads.
+        let response = try await send("GET", path: path,
+                                      headers: revision.map { ["If-Match": $0] } ?? [:], limit: 1024).checked(path: path)
+        guard response.data == data,
+              revision == nil || response.headers["etag"] == nil || response.headers["etag"] == revision else {
+            throw StorageError.invalidResponse
+        }
+        guard let revision = conditionalETag(response.headers["etag"]) ?? revision else {
+            // Some servers expose versions only through DAV properties/HEAD.
+            let downloaded = try await download(.init(id: path, path: path, isDirectory: false), maxBytes: 1024)
+            guard downloaded.data == data else { throw StorageError.invalidResponse }
+            return downloaded.file
+        }
+        return RemoteFile(id: path, path: path, isDirectory: false, revision: revision, size: Int64(data.count))
+    }
+
+    private func deleteTemporaryFile(_ path: String, revision: String? = nil) async throws {
+        // Only our UUID-named probe/upload files reach this method. Use a known
+        // version when available; cleanup does not need to read these files first.
+        _ = try await send("DELETE", path: path,
+                           headers: revision.map { ["If-Match": $0] } ?? [:]).checked(path: path)
     }
 
     private static let propertyBody = Data("""
     <?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>
     """.utf8)
 
-    private func properties(path: String, depth: Int) async throws -> [RemoteFile] {
+    private func properties(path: String, depth: Int, createRootIfMissing: Bool = false) async throws -> [RemoteFile] {
         let result = try await send("PROPFIND", path: path,
                                     headers: ["Depth": String(depth), "Content-Type": "application/xml; charset=utf-8"],
-                                    body: Self.propertyBody).checked(path: path)
+                                    body: Self.propertyBody)
+        if createRootIfMissing, path.isEmpty, result.status == 404 {
+            _ = try await send("MKCOL", path: "").checked()
+            return try await properties(path: path, depth: depth)
+        }
+        _ = try result.checked(path: path)
         guard result.status == 207 else { throw StorageError.invalidResponse }
         let parser = WebDAVMultistatusParser()
         return try parser.parse(result.data, root: rootURL)
