@@ -13,13 +13,15 @@ enum OrgendaDateLayout {
     }
 }
 
-struct OrgendaDateButton: View {
-    struct Selection {
+struct OrgendaDateButton: View, Equatable {
+    struct Selection: Equatable {
         let id: String
         let namespace: Namespace.ID
     }
 
     let date: Date
+    let dayNumber: Int
+    let isWeekend: Bool
     let isSelected: Bool
     let isToday: Bool
     var isDimmed = false
@@ -30,28 +32,37 @@ struct OrgendaDateButton: View {
     var selection: Selection? = nil
     let action: () -> Void
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.date == rhs.date
+            && lhs.dayNumber == rhs.dayNumber
+            && lhs.isWeekend == rhs.isWeekend
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isToday == rhs.isToday
+            && lhs.isDimmed == rhs.isDimmed
+            && lhs.showsWeekday == rhs.showsWeekday
+            && lhs.scalesForAccessibility == rhs.scalesForAccessibility
+            && lhs.eventMarker == rhs.eventMarker
+            && lhs.selection == rhs.selection
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .subheadline) private var scaledDayNumberSize = OrgendaDateLayout.dayNumberSize
 
-    private var isWeekend: Bool {
-        let weekday = Calendar.autoupdatingCurrent.component(.weekday, from: date)
-        return weekday == 1 || weekday == 7
-    }
-
     var body: some View {
         Button(action: action) {
             VStack(spacing: showsWeekday ? OrgendaSpacing.compactInset : OrgendaDateLayout.eventMarkerSpacing) {
                 if showsWeekday {
-                    Text(date.formatted(.dateTime.weekday(.narrow)).uppercased())
+                    Text(date, format: .dateTime.weekday(.narrow))
+                        .textCase(.uppercase)
                         .font(.footnote.weight(.semibold))
                         .lineLimit(1)
                         .fixedSize()
                         .foregroundStyle(isWeekend ? OrgendaTheme.weekend : .secondary)
                 }
 
-                dayNumber
+                dayNumberView
 
                 if let eventMarker {
                     Circle()
@@ -67,8 +78,7 @@ struct OrgendaDateButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(date.formatted(date: .complete, time: .omitted))
-        .accessibilityValue(isToday ? "Today" : "")
+        .accessibilityLabel(Text(date, format: .dateTime.weekday(.wide).month(.wide).day().year()))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
@@ -87,8 +97,8 @@ struct OrgendaDateButton: View {
         }
     }
 
-    private var dayNumber: some View {
-        Text(String(Calendar.autoupdatingCurrent.component(.day, from: date)))
+    private var dayNumberView: some View {
+        Text(String(dayNumber))
             .font(.subheadline.weight(isSelected ? .semibold : .regular))
             .fontDesign(.rounded)
             .lineLimit(1)

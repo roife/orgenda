@@ -71,8 +71,11 @@ struct SearchView: View {
             completedSearch = nil
             return
         }
-        try? await Task.sleep(for: .milliseconds(300))
-        guard !Task.isCancelled else { return }
+        // Only debounce when typing a new query; switching scope runs immediately.
+        if completedSearch?.query != request.query {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+        }
         let matches = await store.search(request.query, scope: request.scope)
         guard !Task.isCancelled, request == searchRequest else { return }
         results = matches
@@ -124,9 +127,10 @@ struct SearchView: View {
     @ViewBuilder
     private var searchContent: some View {
         if trimmedQuery.isEmpty {
-            if suggestions.isAvailable {
+            let currentSuggestions = suggestions
+            if currentSuggestions.isAvailable {
                 SearchSuggestionsView(
-                    store: store, scope: scope, suggestions: suggestions, query: $query,
+                    store: store, scope: scope, suggestions: currentSuggestions, query: $query,
                     onPresent: { presentation = $0 }
                 )
             } else {

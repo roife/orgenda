@@ -73,14 +73,7 @@ struct OrgItemScheduleSection: View {
 
     private func initialTime(on date: Date) -> Date {
         guard date == date.startOfDay else { return date }
-        let calendar = Calendar.autoupdatingCurrent
-        let now = Date.now
-        return calendar.date(
-            bySettingHour: calendar.component(.hour, from: now),
-            minute: calendar.component(.minute, from: now),
-            second: 0,
-            of: date
-        ) ?? date
+        return date.applyingTime(from: .now)
     }
 
     @ViewBuilder
@@ -103,14 +96,7 @@ struct OrgItemScheduleSection: View {
     private func quickDateButton(_ title: LocalizedStringKey, date: Date) -> some View {
         Button(title) {
             onDismissKeyboard()
-            let calendar = Calendar.autoupdatingCurrent
-            let scheduled = draft.scheduled ?? .now
-            draft.scheduled = calendar.date(
-                bySettingHour: calendar.component(.hour, from: scheduled),
-                minute: calendar.component(.minute, from: scheduled),
-                second: 0,
-                of: date
-            ) ?? date
+            draft.scheduled = date.applyingTime(from: draft.scheduled ?? .now)
         }
         .frame(minHeight: 44)
         .accessibilityHint("Changes the scheduled date and keeps the selected time")

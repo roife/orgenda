@@ -27,7 +27,7 @@ extension WorkspaceStore {
 
     func reschedule(_ baseline: OrgItem, to day: Date) -> WorkspaceGestureUndo? {
         gestureChange(for: baseline, label: String(localized: "Scheduled · \(OrgendaDatePresentation.relativeDate(day))")) {
-            guard items.contains(where: { $0.id == baseline.id && $0.source.file == baseline.source.file }) else {
+            guard let current = item(withID: baseline.id), current.source.file == baseline.source.file else {
                 operationError = String(localized: "The task was moved or removed. Reopen it before rescheduling.")
                 return
             }
@@ -37,8 +37,8 @@ extension WorkspaceStore {
                 return
             }
             var draft = baseline
-            let calendar = Calendar.autoupdatingCurrent
             if let original = baseline.scheduled {
+                let calendar = Calendar.autoupdatingCurrent
                 let time = calendar.dateComponents([.hour, .minute, .second], from: original)
                 draft.scheduled = calendar.date(bySettingHour: time.hour ?? 0, minute: time.minute ?? 0,
                                                second: time.second ?? 0, of: day)
@@ -68,8 +68,12 @@ extension WorkspaceStore {
     }
 
     func refileTargets(for item: OrgItem) -> [OrgRefileTarget] {
-        OrgWorkflowOperations.refileTargets(in: documents, refilePaths: Set(configuration.files.refile),
-                                           maxLevel: configuration.files.refileMaxLevel).filter {
+        OrgWorkflowOperations.refileTargets(
+            in: documents,
+            parsedDocuments: parsedDocuments,
+            refilePaths: Set(configuration.files.refile),
+            maxLevel: configuration.files.refileMaxLevel
+        ).filter {
             $0.path != item.source.file || $0.headingStartByte != item.source.startByte
         }
     }
@@ -86,7 +90,7 @@ extension WorkspaceStore {
         await persistFileEdits()
         await waitForWorkspaceIndex()
         guard dirtyFilePaths.isEmpty, fileSaveErrors.isEmpty,
-              let current = items.first(where: { $0.id == baseline.id }),
+              let current = item(withID: baseline.id),
               current.hasSameEditableValues(as: baseline),
               let source = documentsByPath[current.source.file] else {
             operationError = String(localized: "The item changed or has unsaved file changes. Reopen it before moving.")
@@ -120,7 +124,7 @@ extension WorkspaceStore {
             }
             try await localStore.refile(source: plan.source, destination: plan.destination,
                 expectedSource: source.contents, expectedDestination: existingDestination?.contents)
-            applyStorageSnapshot(try await localStore.snapshot())
+            applyStorageSnapshot(try await localStore.snapshot(since: appliedStorageRevision))
             operationError = nil
             await waitForWorkspaceIndex()
             Task { await self.synchronizeFiles(automatic: true, pushOnly: true) }

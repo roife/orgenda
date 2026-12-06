@@ -70,14 +70,19 @@ actor OrgSyntaxHighlighter {
            snapshot.source.utf8.elementsEqual(source.utf8) { return snapshot }
         syntax.update(source, path: "highlight.org", configuration: configuration)
         let previous = Dictionary(uniqueKeysWithValues: (snapshot?.blocks ?? []).map { ($0.id, $0) })
+        let children = syntax.root!.children
         var blocks: [OrgHighlightBlock] = []
+        blocks.reserveCapacity(children.count)
         var byteOffset = 0
         var utf16Offset = 0
-        // Random-access slices avoid walking String.UTF8View from its start for every block.
-        let bytes = Array(source.utf8)
-        for node in syntax.root!.children {
+        // Walk UTF-8 view forward once in O(N) without copying the whole source or allocating gap Strings.
+        let utf8 = source.utf8
+        var cursor = utf8.startIndex
+        for node in children {
             if node.startByte > byteOffset {
-                utf16Offset += String(decoding: bytes[byteOffset..<node.startByte], as: UTF8.self).utf16.count
+                let gapEnd = utf8.index(cursor, offsetBy: node.startByte - byteOffset)
+                utf16Offset += Self.utf16Length(ofUTF8Slice: utf8[cursor..<gapEnd])
+                cursor = gapEnd
             }
             let cached = syntax.reusedBlockIDs.contains(node.id) ? previous[node.id] : nil
             let length = cached?.range.length ?? node.text.utf16.count
@@ -85,12 +90,26 @@ actor OrgSyntaxHighlighter {
             blocks.append(OrgHighlightBlock(id: node.id, revision: cached?.revision ?? UUID(),
                                             range: NSRange(location: utf16Offset, length: length), spans: spans))
             utf16Offset += length
+            let blockByteLen = node.endByte - node.startByte
+            if blockByteLen > 0 {
+                cursor = utf8.index(cursor, offsetBy: blockByteLen)
+            }
             byteOffset = node.endByte
         }
         let result = OrgHighlightSnapshot(source: source, baseWorkflow: configuration.workflow,
                                           workflow: syntax.workflow!, blocks: blocks)
         snapshot = result
         return result
+    }
+
+    private nonisolated static func utf16Length(ofUTF8Slice slice: Substring.UTF8View) -> Int {
+        var count = 0
+        for byte in slice {
+            if (byte & 0xC0) != 0x80 {
+                count += byte >= 0xF0 ? 2 : 1
+            }
+        }
+        return count
     }
 
     private nonisolated static func spans(in block: ParsedOrgNode) -> [OrgHighlightSpan] {
@@ -183,15 +202,15 @@ actor OrgSyntaxHighlighter {
 
 }
 
-/// A linear-time map from UTF-8 byte boundaries to UTF-16 offsets. A `nil`
+/// A linear-time map from UTF-8 byte boundaries to UTF-16 offsets. A `-1`
 /// entry represents an offset inside a multi-byte Unicode scalar.
 private struct UTF16RangeMap {
-    private let offsets: [Int?]
+    private let offsets: [Int32]
 
     init(_ source: String) {
-        var offsets = Array<Int?>(repeating: nil, count: source.utf8.count + 1)
+        var offsets = [Int32](repeating: -1, count: source.utf8.count + 1)
         var byteOffset = 0
-        var utf16Offset = 0
+        var utf16Offset: Int32 = 0
         offsets[0] = 0
 
         for scalar in source.unicodeScalars {
@@ -206,11 +225,11 @@ private struct UTF16RangeMap {
     func range(startByte: Int, endByte: Int) -> NSRange? {
         guard startByte >= 0,
               endByte > startByte,
-              endByte < offsets.count,
-              let location = offsets[startByte],
-              let upperBound = offsets[endByte]
+              endByte < offsets.count
         else { return nil }
-
-        return NSRange(location: location, length: upperBound - location)
+        let location = offsets[startByte]
+        let upperBound = offsets[endByte]
+        guard location >= 0, upperBound >= 0 else { return nil }
+        return NSRange(location: Int(location), length: Int(upperBound - location))
     }
 }

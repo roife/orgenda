@@ -54,6 +54,51 @@ struct OrgendaCalendarSizing {
     let dayNumberSize: CGFloat
     let weekdayLineHeight: CGFloat
     let monthLabelHeight: CGFloat
+    let accessibleDayDiameter: CGFloat
+    let accessibleDateStripHeight: CGFloat
+    let yearRowHeight: CGFloat
+    let yearHeight: CGFloat
+    let weekSelectionHeight: CGFloat
+    let monthSelectionHeight: CGFloat
+    let yearSelectionHeight: CGFloat
+    let monthDragPosition: CGFloat
+    let yearDragPosition: CGFloat
+
+    init(
+        usesAccessibilityText: Bool,
+        dayNumberSize: CGFloat,
+        weekdayLineHeight: CGFloat,
+        monthLabelHeight: CGFloat
+    ) {
+        self.usesAccessibilityText = usesAccessibilityText
+        self.dayNumberSize = dayNumberSize
+        self.weekdayLineHeight = weekdayLineHeight
+        self.monthLabelHeight = monthLabelHeight
+
+        let accessibleDiameter = OrgendaDateLayout.accessibleDayDiameter(numberSize: dayNumberSize)
+        let accessibleStrip = accessibleDiameter + weekdayLineHeight + OrgendaDateLayout.eventMarkerDiameter
+            + OrgendaSpacing.compactInset * 4
+        let rowHeight: CGFloat = usesAccessibilityText ? max(44, monthLabelHeight + 16) : monthLabelHeight + 78
+        let totalYearHeight = rowHeight * 4 + OrgendaCalendarLayout.yearRowSpacing * 3
+        let weekdayChrome: CGFloat = usesAccessibilityText ? 0 : weekdayLineHeight + OrgendaSpacing.inlineGap
+
+        self.accessibleDayDiameter = accessibleDiameter
+        self.accessibleDateStripHeight = accessibleStrip
+        self.yearRowHeight = rowHeight
+        self.yearHeight = totalYearHeight
+
+        let weekHeight = (usesAccessibilityText ? accessibleStrip : OrgendaDateLayout.dayCellHeight) + weekdayChrome
+        let monthHeight = (usesAccessibilityText ? accessibleStrip : OrgendaCalendarLayout.monthHeight) + weekdayChrome
+        self.weekSelectionHeight = weekHeight
+        self.monthSelectionHeight = monthHeight
+        self.yearSelectionHeight = totalYearHeight
+
+        // Week and Month share a date strip at accessibility sizes, but still
+        // need distinct drag stops so both remain reachable.
+        let monthPos = max(96, monthHeight - weekHeight)
+        self.monthDragPosition = monthPos
+        self.yearDragPosition = monthPos + max(96, totalYearHeight - monthHeight)
+    }
 
     func calendarHeight(for density: Density) -> CGFloat {
         switch density {
@@ -64,49 +109,37 @@ struct OrgendaCalendarSizing {
     }
 
     func selectionHeight(for density: Density) -> CGFloat {
-        calendarHeight(for: density)
-            + (density != .year && !usesAccessibilityText ? weekdayLineHeight + OrgendaSpacing.inlineGap : 0)
+        switch density {
+        case .week: weekSelectionHeight
+        case .month: monthSelectionHeight
+        case .year: yearSelectionHeight
+        }
     }
 
     func dragPosition(for density: Density) -> CGFloat {
-        // Week and Month share a date strip at accessibility sizes, but still
-        // need distinct drag stops so both remain reachable.
-        let month = max(96, selectionHeight(for: .month) - selectionHeight(for: .week))
         switch density {
-        case .week: return 0
-        case .month: return month
-        case .year: return month + max(96, selectionHeight(for: .year) - selectionHeight(for: .month))
+        case .week: 0
+        case .month: monthDragPosition
+        case .year: yearDragPosition
         }
     }
 
     func density(at position: CGFloat) -> Density {
-        if position < dragPosition(for: .month) / 2 { return .week }
-        if position < (dragPosition(for: .month) + dragPosition(for: .year)) / 2 { return .month }
+        if position < monthDragPosition / 2 { return .week }
+        if position < (monthDragPosition + yearDragPosition) / 2 { return .month }
         return .year
     }
 
     func selectionHeight(at position: CGFloat) -> CGFloat {
-        let lower: Density = position < dragPosition(for: .month) ? .week : .month
-        let upper: Density = lower == .week ? .month : .year
-        let progress = (position - dragPosition(for: lower)) / (dragPosition(for: upper) - dragPosition(for: lower))
-        return selectionHeight(for: lower) + (selectionHeight(for: upper) - selectionHeight(for: lower)) * progress
+        if position < monthDragPosition {
+            let progress = position / monthDragPosition
+            return weekSelectionHeight + (monthSelectionHeight - weekSelectionHeight) * progress
+        }
+        let progress = (position - monthDragPosition) / (yearDragPosition - monthDragPosition)
+        return monthSelectionHeight + (yearSelectionHeight - monthSelectionHeight) * progress
     }
 
-    var accessibleDayDiameter: CGFloat {
-        OrgendaDateLayout.accessibleDayDiameter(numberSize: dayNumberSize)
+    var miniMonthTopInset: CGFloat {
+        (yearRowHeight - monthLabelHeight - OrgendaSpacing.inlineGap - OrgendaCalendarLayout.miniMonthHeight) / 2
     }
-
-    var accessibleDateStripHeight: CGFloat {
-        accessibleDayDiameter + weekdayLineHeight + OrgendaDateLayout.eventMarkerDiameter
-            + OrgendaSpacing.compactInset * 4
-    }
-
-    var yearRowHeight: CGFloat {
-        usesAccessibilityText ? max(44, monthLabelHeight + 16) : monthLabelHeight + 78
-    }
-
-    var yearHeight: CGFloat {
-        yearRowHeight * 4 + OrgendaCalendarLayout.yearRowSpacing * 3
-    }
-
 }

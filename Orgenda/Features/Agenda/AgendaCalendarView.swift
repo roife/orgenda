@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct AgendaCalendarView<Row: View>: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.orgendaCalendarMinimumDensity) private var minimumDensity
     @Bindable var store: WorkspaceStore
@@ -14,14 +13,8 @@ struct AgendaCalendarView<Row: View>: View {
     let onShowOverdue: () -> Void
     @ViewBuilder let row: (OrgItem) -> Row
     @State private var density: OrgendaCalendar.Density = .week
-    @State private var timelineAnchor = Date.now.startOfDay
-    /// Precomputed (key, date) pairs: rebuilding 396 calendar dates and day
-    /// keys on every body evaluation was the agenda's main scroll cost.
-    @State private var timelineDays: [AgendaDay] = AgendaDay.days(around: Date.now.startOfDay)
     @State private var timelineScrollRequest = 0
-    @State private var timelineTopVisibleDayKey: String?
-    @State private var timelineScrollSelection: Date?
-    @State private var isScrollingTimeline = false
+    @State private var scrollTracker = TimelineScrollTracker()
     @State private var journalCapture: JournalCapture?
 
     private struct JournalCapture: Identifiable {
@@ -29,22 +22,21 @@ struct AgendaCalendarView<Row: View>: View {
         var id: Date { date }
     }
 
-
     var body: some View {
         GeometryReader { geometry in
             let usesColumns = UIDevice.current.userInterfaceIdiom == .pad
                 && minimumDensity == .month
                 && geometry.size.width >= 700 && !dynamicTypeSize.isAccessibilitySize
             calendarLayout(usesColumns: usesColumns, availableSize: geometry.size)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("calendar.layout")
-            .accessibilityValue(usesColumns ? "Columns" : "Stacked")
-            .onChange(of: usesColumns) { _, _ in
-                // AnyLayout keeps the panels alive while resizing. Re-anchor
-                // the timeline to the selected day after its width changes.
-                timelineScrollSelection = nil
-                timelineScrollRequest &+= 1
-            }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("calendar.layout")
+                .accessibilityValue(usesColumns ? "Columns" : "Stacked")
+                .onChange(of: usesColumns) { _, _ in
+                    // AnyLayout keeps the panels alive while resizing. Re-anchor
+                    // the timeline to the selected day after its width changes.
+                    scrollTracker.scrollSelection = nil
+                    timelineScrollRequest &+= 1
+                }
         }
         .sheet(item: $journalCapture) { capture in
             JournalComposer(store: store, date: capture.date)
@@ -61,7 +53,7 @@ struct AgendaCalendarView<Row: View>: View {
         .onChange(of: dynamicTypeSize) { _, _ in
             // Larger section headers change timeline geometry; keep the selected
             // day in view instead of leaving the same obsolete pixel offset.
-            timelineScrollSelection = nil
+            scrollTracker.scrollSelection = nil
             timelineScrollRequest &+= 1
         }
     }
@@ -84,60 +76,125 @@ struct AgendaCalendarView<Row: View>: View {
     }
 
     private var calendarPanel: some View {
-        calendar
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("calendar.datePanel")
-    }
-
-    private var contentPanel: some View {
-        agendaTimeline
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("calendar.contentPanel")
-    }
-
-    private var calendar: some View {
-        OrgendaCalendar(
-            selectedDate: $store.selectedDate,
+        AgendaCalendarHeaderPanel(
+            store: store,
             density: $density,
-            markedDates: store.markedAgendaDays.union(store.journalEntries.map { $0.date.orgendaDayKey }),
-            showsNavigationControls: isActive,
-            controlsInHeader: true,
+            isActive: isActive,
             onCapture: { onCapture(store.selectedDate) },
-            onCaptureJournal: {
-                journalCapture = JournalCapture(date: store.selectedDate)
-            },
-            onScheduleTask: { transfer, date in onReschedule(transfer.item, date) },
+            onCaptureJournal: { journalCapture = JournalCapture(date: store.selectedDate) },
+            onReschedule: onReschedule,
             onReturnToday: {
-                timelineScrollSelection = nil
+                scrollTracker.scrollSelection = nil
                 timelineScrollRequest &+= 1
             }
         )
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("calendar.datePanel")
     }
 
-    private var agendaTimeline: some View {
+    private var contentPanel: some View {
+        AgendaTimelineView(
+            store: store,
+            isActive: isActive,
+            scrollRequest: timelineScrollRequest,
+            scrollTracker: scrollTracker,
+            onToggle: onToggle,
+            onOpen: onOpen,
+            onShowInFile: onShowInFile,
+            onShowOverdue: onShowOverdue,
+            row: row
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("calendar.contentPanel")
+    }
+}
+
+/// Decouples calendar density / date-header updates from the 396-day timeline.
+private struct AgendaCalendarHeaderPanel: View {
+    @Bindable var store: WorkspaceStore
+    @Binding var density: OrgendaCalendar.Density
+    let isActive: Bool
+    let onCapture: () -> Void
+    let onCaptureJournal: () -> Void
+    let onReschedule: (OrgItem, Date) -> Void
+    let onReturnToday: () -> Void
+
+    var body: some View {
+        OrgendaCalendar(
+            selectedDate: $store.selectedDate,
+            density: $density,
+            markedDates: store.markedCalendarDays,
+            showsNavigationControls: isActive,
+            controlsInHeader: true,
+            onCapture: onCapture,
+            onCaptureJournal: onCaptureJournal,
+            onScheduleTask: { transfer, date in onReschedule(transfer.item, date) },
+            onReturnToday: onReturnToday
+        )
+    }
+}
+
+/// Non-observable scroll bookkeeping so 120Hz scroll visibility & phase updates
+/// never trigger SwiftUI body re-evaluations.
+private final class TimelineScrollTracker {
+    var topVisibleDayKey: String?
+    var scrollSelection: Date?
+    var isScrolling = false
+}
+
+/// Decouples timeline scrolling and per-day item/journal rendering from calendar density.
+private struct AgendaTimelineView<Row: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let store: WorkspaceStore
+    let isActive: Bool
+    let scrollRequest: Int
+    let scrollTracker: TimelineScrollTracker
+    let onToggle: (OrgItem) -> Void
+    let onOpen: (OrgItem) -> Void
+    let onShowInFile: (OrgItem) -> Void
+    let onShowOverdue: () -> Void
+    @ViewBuilder let row: (OrgItem) -> Row
+
+    @State private var timelineAnchor = Date.now.startOfDay
+    @State private var timeline: AgendaTimelineWindow = AgendaTimelineWindow(anchor: Date.now.startOfDay)
+
+    private struct ScrollTarget: Equatable {
+        let date: Date
+        let request: Int
+    }
+
+    var body: some View {
+        let todayKey = Date.now.orgendaDayKey
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: OrgendaSpacing.compactInset, pinnedViews: [.sectionHeaders]) {
-                    ForEach(timelineDays) { day in
+                    ForEach(timeline.days) { day in
+                        let dayItems = store.items(on: day.date, dayKey: day.key)
+                        let dayJournal = store.journal(on: day.date, dayKey: day.key)
+                        let isToday = day.key == todayKey
                         Section {
                             // A recurring item keeps its source ID across days.
                             // Give each day a layout boundary so LazyVStack does
                             // not flatten those occurrences into duplicate rows.
                             VStack(alignment: .leading, spacing: OrgendaSpacing.compactInset) {
                                 AgendaDayContent(
-                                    date: day.date, dayItems: store.items(on: day.date),
-                                    journalEntries: store.journal(on: day.date),
-                                    overdueCount: store.overdueCount,
-                                    onToggle: onToggle, onOpen: onOpen,
-                                    onShowInFile: onShowInFile, onShowOverdue: onShowOverdue,
+                                    date: day.date,
+                                    isToday: isToday,
+                                    dayItems: dayItems,
+                                    journalEntries: dayJournal,
+                                    overdueCount: isToday ? store.overdueCount : 0,
+                                    onToggle: onToggle,
+                                    onOpen: onOpen,
+                                    onShowInFile: onShowInFile,
+                                    onShowOverdue: onShowOverdue,
                                     row: row
                                 )
                             }
                             .fixedSize(horizontal: false, vertical: true)
                         } header: {
-                            AgendaDayHeader(date: day.date, count: store.items(on: day.date).count)
+                            AgendaDayHeader(date: day.date, count: dayItems.count)
                         }
                         .id(day.key)
                     }
@@ -157,38 +214,39 @@ struct AgendaCalendarView<Row: View>: View {
             .onScrollPhaseChange { _, phase in
                 switch phase {
                 case .tracking, .interacting, .decelerating:
-                    isScrollingTimeline = true
+                    scrollTracker.isScrolling = true
                     selectTopTimelineDay()
                 case .idle:
                     selectTopTimelineDay()
-                    isScrollingTimeline = false
+                    scrollTracker.isScrolling = false
                 case .animating:
-                    isScrollingTimeline = false
+                    scrollTracker.isScrolling = false
                 @unknown default:
-                    isScrollingTimeline = false
+                    scrollTracker.isScrolling = false
                 }
             }
             .onChange(of: timelineAnchor) { _, anchor in
-                timelineDays = AgendaDay.days(around: anchor)
+                timeline = AgendaTimelineWindow(anchor: anchor)
             }
-            .task(id: "\(store.selectedDate.timeIntervalSince1970)-\(timelineScrollRequest)") {
+            .task(id: ScrollTarget(date: store.selectedDate, request: scrollRequest)) {
                 let date = store.selectedDate
                 // A scroll-derived selection must not trigger a scroll back
                 // to the beginning of the day or interrupt deceleration.
-                guard date != timelineScrollSelection else { return }
-                timelineScrollSelection = nil
-                isScrollingTimeline = false
+                guard date != scrollTracker.scrollSelection else { return }
+                scrollTracker.scrollSelection = nil
+                scrollTracker.isScrolling = false
                 if date < timelineAnchor.adding(days: -30) || date > timelineAnchor.adding(days: 365) {
                     timelineAnchor = date.startOfDay
                 }
                 // Let a new date range enter the layout before resolving its ID.
                 await Task.yield()
-                guard !Task.isCancelled, !isScrollingTimeline else { return }
+                guard !Task.isCancelled, !scrollTracker.isScrolling else { return }
+                let targetKey = date.orgendaDayKey
                 if reduceMotion {
-                    proxy.scrollTo(date.orgendaDayKey, anchor: .top)
+                    proxy.scrollTo(targetKey, anchor: .top)
                 } else {
                     withAnimation(OrgendaMotion.animation(.content, reduceMotion: false)) {
-                        proxy.scrollTo(date.orgendaDayKey, anchor: .top)
+                        proxy.scrollTo(targetKey, anchor: .top)
                     }
                 }
             }
@@ -196,20 +254,27 @@ struct AgendaCalendarView<Row: View>: View {
     }
 
     private func updateTopVisibleTimelineDay(from visibleDayKeys: [String]) {
-        let visibleDayKeys = Set(visibleDayKeys)
-        timelineTopVisibleDayKey = timelineDays.first(where: { visibleDayKeys.contains($0.key) })?.key
+        // Pick the earliest visible day in O(V) via preindexed rank instead of O(396).
+        var bestKey: String?
+        var bestRank = Int.max
+        for key in visibleDayKeys {
+            if let rank = timeline.rankByKey[key], rank < bestRank {
+                bestRank = rank
+                bestKey = key
+            }
+        }
+        scrollTracker.topVisibleDayKey = bestKey
         selectTopTimelineDay()
     }
 
     private func selectTopTimelineDay() {
-        guard isActive, isScrollingTimeline,
-              let key = timelineTopVisibleDayKey,
-              let day = timelineDays.first(where: { $0.key == key }),
-              day.date != store.selectedDate else { return }
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            timelineScrollSelection = day.date
+        guard isActive, scrollTracker.isScrolling,
+              let key = scrollTracker.topVisibleDayKey,
+              let rank = timeline.rankByKey[key] else { return }
+        let day = timeline.days[rank]
+        guard day.date != store.selectedDate else { return }
+        OrgendaMotion.withoutAnimation {
+            scrollTracker.scrollSelection = day.date
             store.selectedDate = day.date
         }
     }
@@ -218,15 +283,28 @@ struct AgendaCalendarView<Row: View>: View {
         let key: String
         let date: Date
         var id: String { key }
-
-        static func days(around anchor: Date) -> [AgendaDay] {
-            (-30...365).map { offset in
-                let date = anchor.adding(days: offset)
-                return AgendaDay(key: date.orgendaDayKey, date: date)
-            }
-        }
     }
 
+    private struct AgendaTimelineWindow {
+        let days: [AgendaDay]
+        let rankByKey: [String: Int]
+
+        init(anchor: Date) {
+            let calendar = Calendar.autoupdatingCurrent
+            var built: [AgendaDay] = []
+            built.reserveCapacity(396)
+            var ranks: [String: Int] = [:]
+            ranks.reserveCapacity(396)
+            for offset in -30...365 {
+                let date = calendar.date(byAdding: .day, value: offset, to: anchor) ?? anchor
+                let key = date.orgendaDayKey(in: calendar)
+                ranks[key] = built.count
+                built.append(AgendaDay(key: key, date: date))
+            }
+            self.days = built
+            self.rankByKey = ranks
+        }
+    }
 }
 
 /// Keep the calendar's intrinsic height intact. A short tablet window scrolls

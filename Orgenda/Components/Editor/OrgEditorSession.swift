@@ -75,8 +75,8 @@ final class OrgEditorSession {
                                    textView.contentOffset.y + textView.adjustedContentInset.top))
         guard let position = textView.closestPosition(to: point) else { return }
         let offset = textView.offset(from: textView.beginningOfDocument, to: position)
-        let source = textView.text as NSString? ?? ""
-        onReadingPositionChange?(source.substring(to: min(max(0, offset), source.length)).utf8.count)
+        let source = textView.text ?? ""
+        onReadingPositionChange?(source.utf8ByteOffset(forUTF16Offset: offset))
     }
 
     func restoreReadingPosition(sourceByte: Int) {
@@ -91,11 +91,7 @@ final class OrgEditorSession {
               textView.bounds.width > 0, textView.bounds.height > 0 else { return }
         pendingReadingByte = nil
         let source = textView.text ?? ""
-        var index = source.utf8.index(source.utf8.startIndex, offsetBy: min(byte, source.utf8.count))
-        while String.Index(index, within: source) == nil, index > source.utf8.startIndex {
-            source.utf8.formIndex(before: &index)
-        }
-        let location = source[..<String.Index(index, within: source)!].utf16.count
+        let location = source.utf16Offset(forUTF8ByteOffset: byte)
         guard let position = textView.position(from: textView.beginningOfDocument, offset: location) else {
             isRestoringReadingPosition = false
             return
@@ -123,8 +119,7 @@ final class OrgEditorSession {
         synchronizeSource?()
         guard let textView else { return }
         let source = textView.text ?? ""
-        let prefix = String(decoding: source.utf8.prefix(max(0, startByte)), as: UTF8.self)
-        let location = min(prefix.utf16.count, source.utf16.count)
+        let location = source.utf16Offset(forUTF8ByteOffset: startByte)
         textView.becomeFirstResponder()
         textView.selectedRange = NSRange(location: location, length: 0)
         textView.scrollRangeToVisible(textView.selectedRange)

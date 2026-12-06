@@ -57,7 +57,7 @@ struct OrgDocumentView: View {
             HighlightedOrgEditor(
                     text: Binding(
                         get: {
-                            store.documents.first { $0.path == path }?.contents ?? ""
+                            store.documentsByPath[path]?.contents ?? ""
                         },
                         set: { store.updateDocument(path: path, contents: $0) }
                     ),
@@ -67,8 +67,7 @@ struct OrgDocumentView: View {
                 )
                 .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
-                .frame(maxWidth: mode == .edit ? .infinity : 0,
-                       maxHeight: mode == .edit ? .infinity : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(mode == .edit ? 1 : 0)
                 .zIndex(mode == .edit ? 1 : 0)
                 .allowsHitTesting(mode == .edit)
@@ -110,7 +109,7 @@ struct OrgDocumentView: View {
                 guard mode == .edit,
                       let query = searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !query.isEmpty, handledSearchQuery != query,
-                      let contents = store.documents.first(where: { $0.path == path })?.contents,
+                      let contents = store.documentsByPath[path]?.contents,
                       contents.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil else { return }
                 handledSearchQuery = query
                 await Task.yield()
@@ -120,7 +119,7 @@ struct OrgDocumentView: View {
             .task(id: locationRequest?.id) {
                 guard let request = locationRequest, handledLocationRequestID != request.id else { return }
                 await store.waitForWorkspaceIndex()
-                let current = store.items.first { $0.id == request.itemID && $0.source.file == path }
+                let current = store.item(withID: request.itemID).flatMap { $0.source.file == path ? $0 : nil }
                 let startByte = current?.source.startByte ?? request.source.startByte
                 guard !Task.isCancelled,
                       let heading = store.parsedDocuments[path]?.root.children.first(where: {

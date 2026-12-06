@@ -6,6 +6,8 @@ struct OrgPreviewPlanning: View {
     let onEdit: (ParsedOrgNode, OrgPlanningEntryDraft) -> Void
 
     var body: some View {
+        let entries = node.children.filter { $0.type == "planning_entry" }
+        let isUpdating = entries.contains { pendingReplacements[$0.id] != nil }
         VStack(alignment: .leading, spacing: OrgendaSpacing.compactInset) {
             ForEach(entries) { entry in
                 let source = pendingReplacements[entry.id]?.replacement ?? entry.text
@@ -14,7 +16,7 @@ struct OrgPreviewPlanning: View {
                     OrgPreviewPlanningEntryControl(
                         entry: entry,
                         draft: draft,
-                        isUpdating: rowIsUpdating,
+                        isUpdating: isUpdating,
                         onEdit: { onEdit(entry, draft) }
                     )
                 } else {
@@ -33,14 +35,6 @@ struct OrgPreviewPlanning: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("org.preview.planning.\(node.startByte)")
     }
-
-    private var entries: [ParsedOrgNode] {
-        node.children.filter { $0.type == "planning_entry" }
-    }
-
-    private var rowIsUpdating: Bool {
-        entries.contains { pendingReplacements[$0.id] != nil }
-    }
 }
 
 struct OrgPreviewPlanningEntryControl: View {
@@ -51,9 +45,14 @@ struct OrgPreviewPlanningEntryControl: View {
     let isUpdating: Bool
     let onEdit: () -> Void
 
-    private var presentation: OrgPreviewDateText { OrgPreviewDateText(draft: draft, locale: locale) }
-
     var body: some View {
+        let presentation = OrgPreviewDateText(draft: draft, locale: locale)
+        let formattedDate = presentation.date
+        let formattedDetails = presentation.details
+        let accessibleValue = showsRawTimestamp
+            ? draft.source
+            : ([presentation.keyword, formattedDate].compactMap { $0 } + formattedDetails).joined(separator: ", ")
+
         Button(action: onEdit) {
             HStack(alignment: .center, spacing: OrgendaSpacing.rowInset) {
                 VStack(alignment: .leading, spacing: OrgendaSpacing.textGap) {
@@ -61,7 +60,8 @@ struct OrgPreviewPlanningEntryControl: View {
                         Text(draft.source.trimmingCharacters(in: .whitespacesAndNewlines))
                             .font(.caption.monospaced())
                     } else {
-                        dateLine.font(.caption)
+                        dateLine(keyword: presentation.keyword, date: formattedDate, details: formattedDetails)
+                            .font(.caption)
                     }
                 }
                 .foregroundStyle(.primary)
@@ -94,17 +94,15 @@ struct OrgPreviewPlanningEntryControl: View {
             }
         }
         .accessibilityLabel(draft.keyword.map { String(localized: "Edit \($0.title) planning") } ?? String(localized: "Edit timestamp"))
-        .accessibilityValue(isUpdating
-            ? String(localized: "\(showsRawTimestamp ? draft.source : presentation.accessibilityValue), Updating")
-            : (showsRawTimestamp ? draft.source : presentation.accessibilityValue))
+        .accessibilityValue(isUpdating ? String(localized: "\(accessibleValue), Updating") : accessibleValue)
         .accessibilityHint("Edit the date and repeat rule. Touch and hold to show the Org timestamp.")
         .accessibilityIdentifier("org.preview.\(draft.keyword == nil ? "timestamp" : "planning").entry.\(entry.startByte)")
     }
 
-    private var dateLine: Text {
-        let prefix = presentation.keyword.map { "\($0): " } ?? ""
-        let details = presentation.details.isEmpty ? "" : " · " + presentation.details.joined(separator: " · ")
-        return Text("\(Text(prefix).foregroundStyle(OrgendaTheme.previewMetadata))\(Text(presentation.date).foregroundStyle(.primary))\(Text(details).foregroundStyle(OrgendaTheme.previewMetadata))")
+    private func dateLine(keyword: String?, date: String, details: [String]) -> Text {
+        let prefix = keyword.map { "\($0): " } ?? ""
+        let suffix = details.isEmpty ? "" : " · " + details.joined(separator: " · ")
+        return Text("\(Text(prefix).foregroundStyle(OrgendaTheme.previewMetadata))\(Text(date).foregroundStyle(.primary))\(Text(suffix).foregroundStyle(OrgendaTheme.previewMetadata))")
     }
 
     private var tint: Color {

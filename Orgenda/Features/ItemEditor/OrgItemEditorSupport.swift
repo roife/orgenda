@@ -84,22 +84,23 @@ struct OrgItemCaptureSheet: View {
 }
 
 struct OrgItemRefileDestinations: View {
-    let targets: [OrgRefileTarget]
-    let items: [OrgItem]
+    let store: WorkspaceStore
+    let item: OrgItem
     let isMoving: Bool
     let onMove: (OrgRefileTarget) -> Void
+    @State private var targets: [OrgRefileTarget] = []
+    @State private var itemsByTargetID: [String: OrgItem] = [:]
+    @State private var hasLoaded = false
 
     var body: some View {
         List(targets) { target in
-            let item = items.first {
-                $0.source.file == target.path && $0.source.startByte == target.headingStartByte
-            }
+            let targetItem = itemsByTargetID[target.id]
             Button { onMove(target) } label: {
                 VStack(alignment: .leading, spacing: OrgendaSpacing.compactInset) {
                     HStack(alignment: .firstTextBaseline, spacing: OrgendaSpacing.rowInset) {
-                        if let item, item.hasWorkflowState { OrgWorkflowIcon(item.state) }
+                        if let targetItem, targetItem.hasWorkflowState { OrgWorkflowIcon(targetItem.state) }
                         Text(target.outline.isEmpty ? target.title : target.outline)
-                            .foregroundStyle(item?.workflowTitleColor ?? .primary)
+                            .foregroundStyle(targetItem?.workflowTitleColor ?? .primary)
                     }
                     Text(target.path).font(.subheadline).foregroundStyle(.secondary)
                 }
@@ -107,11 +108,21 @@ struct OrgItemRefileDestinations: View {
             .disabled(isMoving)
         }
         .overlay {
-            if targets.isEmpty {
+            if hasLoaded && targets.isEmpty {
                 ContentUnavailableView("No destinations yet", systemImage: "folder", description:
                     Text("Create a heading in Actions, Projects, Routines, or Someday to use it as a destination."))
                     .orgendaEmptyState()
             }
+        }
+        .task {
+            let computed = store.refileTargets(for: item)
+            let lookup = Dictionary(
+                store.items.map { ("\($0.source.file):\($0.source.startByte)", $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            targets = computed
+            itemsByTargetID = lookup
+            hasLoaded = true
         }
         .navigationTitle("Move to")
         .navigationBarTitleDisplayMode(.inline)

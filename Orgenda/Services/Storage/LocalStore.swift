@@ -42,6 +42,32 @@ actor LocalStore {
                       source: .remote(remote), recoveryDirectory: recoveryDirectory)
     }
 
+    /// Opens a `LocalStore` off the caller's actor so SQLite initialization and
+    /// initial blob hydration never stall `@MainActor`.
+    static func open(
+        connection: StorageConnection,
+        cacheDirectory: URL,
+        folder: WorkspaceFileStore,
+        recoveryDirectory: URL? = nil
+    ) async throws -> LocalStore {
+        try await Task.detached(priority: .userInitiated) {
+            try LocalStore(connection: connection, cacheDirectory: cacheDirectory,
+                           folder: folder, recoveryDirectory: recoveryDirectory)
+        }.value
+    }
+
+    static func open(
+        connection: StorageConnection,
+        cacheDirectory: URL,
+        remote: any RemoteWorkspaceBackend,
+        recoveryDirectory: URL? = nil
+    ) async throws -> LocalStore {
+        try await Task.detached(priority: .userInitiated) {
+            try LocalStore(connection: connection, cacheDirectory: cacheDirectory,
+                           remote: remote, recoveryDirectory: recoveryDirectory)
+        }.value
+    }
+
     private init(connection: StorageConnection, cacheDirectory: URL, source: Source,
                  recoveryDirectory: URL?) throws {
         self.connection = connection
@@ -56,7 +82,7 @@ actor LocalStore {
         blobCache = cache
         state = try database.load(identity: connection.identity) { hash in
             if let cached = cache[hash]?.text { return cached }
-            guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { throw StorageError.invalidResponse }
+            guard Self.isValidBlobHash(hash) else { throw StorageError.invalidResponse }
             let data = try Data(contentsOf: blobs.appendingPathComponent(hash))
             guard Self.digest(data) == hash, let value = String(data: data, encoding: .utf8) else { throw StorageError.invalidResponse }
             cache[hash] = CachedWorkspaceBlob(text: value)
@@ -130,11 +156,13 @@ actor LocalStore {
         return document
     }
 
-    func write(path: String, contents: String, expectedContents: String?) throws {
+    @discardableResult
+    func write(path: String, contents: String, expectedContents: String?) throws -> String {
         try write(path: path, contents: contents, expectedBlob: expectedContents.map { Self.digest(Data($0.utf8)) })
     }
 
-    func write(path visiblePath: String, contents: String, expectedBlob: String?) throws {
+    @discardableResult
+    func write(path visiblePath: String, contents: String, expectedBlob: String?) throws -> String {
         try Self.validateVisibleDocument(visiblePath)
         let path = underlyingPath(visiblePath)
         let folded = Self.fold(visiblePath)
@@ -150,13 +178,13 @@ actor LocalStore {
         let current = state.pending[path]?.blob ?? state.entries[path]?.blob
         let bytes = Data(contents.utf8)
         let hash = Self.digest(bytes)
-        if current == hash { return }
+        if current == hash { return hash }
         if current != expectedBlob {
             // A remote refresh can finish while the UI still holds an edit
             // based on the preceding snapshot. Save that edit durably, but do
             // not silently rebase it onto the unseen remote version.
             guard state.pending[path] == nil else { throw StorageError.conflict(path) }
-            let blob = try storeBlob(bytes)
+            let blob = try storeBlob(bytes, precomputedHash: hash, text: contents)
             let baselineBlob = expectedBlob
             let existing = state.entries[path]
             var pending = WorkspaceDraft(blob: blob, base: existing?.file, baseBlob: baselineBlob)
@@ -166,9 +194,9 @@ actor LocalStore {
                 remoteContents: try existing?.blob.map { try text($0) }, remoteRevision: existing?.file.revision,
                 detectedAt: .now, remoteModifiedAt: existing?.file.modifiedAt)
             try commitFile(path: path, file: existing, draft: pending, conflict: conflict)
-            return
+            return blob
         }
-        let blob = try storeBlob(bytes)
+        let blob = try storeBlob(bytes, precomputedHash: hash, text: contents)
         let existing = state.entries[path]
         var pending = state.pending[path] ?? WorkspaceDraft(blob: blob, base: existing?.file, baseBlob: existing?.blob)
         pending.fileID = state.pending[path]?.fileID ?? existing?.fileID ?? UUID()
@@ -181,6 +209,7 @@ actor LocalStore {
                 remoteRevision: nil, detectedAt: .now, remoteModifiedAt: nil)
         } else { conflict?.localContents = contents }
         try commitFile(path: path, file: existing, draft: pending, conflict: conflict)
+        return blob
     }
 
     func archiveUnsynced(to destination: URL) throws {
@@ -312,7 +341,7 @@ actor LocalStore {
         for file in try FileManager.default.contentsOfDirectory(at: blobs,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
             let name = file.lastPathComponent
-            guard name.count == 64, name.allSatisfy({ $0.isHexDigit }), !referenced.contains(name) else { continue }
+            guard Self.isValidBlobHash(name), !referenced.contains(name) else { continue }
             let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             if values.isRegularFile == true, values.isSymbolicLink != true { try FileManager.default.removeItem(at: file) }
         }
@@ -320,25 +349,33 @@ actor LocalStore {
         commitsSinceBlobCleanup = 0
     }
 
-    func storeBlob(_ data: Data) throws -> String {
-        let hash = Self.digest(data)
+    func storeBlob(_ data: Data, precomputedHash: String? = nil, text decodedText: String? = nil) throws -> String {
+        let hash = precomputedHash ?? Self.digest(data)
         let url = directory.appendingPathComponent("blobs").appendingPathComponent(hash)
         var needsWrite = true
         if FileManager.default.fileExists(atPath: url.path) {
-            // A matching filename does not prove an earlier blob is intact.
-            // Verify its bytes before acknowledging a new durable reference.
-            let existing = try Data(contentsOf: url)
-            needsWrite = existing != data
+            // Verify bytes before acknowledging a new durable reference;
+            // if already verified in-memory and present on disk, skip re-read.
+            if blobCache[hash] != nil {
+                needsWrite = false
+            } else {
+                let existing = try Data(contentsOf: url)
+                needsWrite = existing != data
+            }
         }
         if needsWrite {
             try data.write(to: url, options: .atomic)
         }
-        cacheBlob(data, hash: hash)
+        if let decodedText {
+            blobCache[hash] = CachedWorkspaceBlob(text: decodedText)
+        } else if blobCache[hash]?.text == nil {
+            cacheBlob(data, hash: hash)
+        }
         return hash
     }
 
     func data(_ blob: String) throws -> Data {
-        guard blob.count == 64, blob.allSatisfy({ $0.isHexDigit }) else { throw StorageError.invalidResponse }
+        guard Self.isValidBlobHash(blob) else { throw StorageError.invalidResponse }
         if let cached = blobCache[blob] {
             if let data = cached.data { return data }
             return Data((cached.text ?? "").utf8)
@@ -479,8 +516,24 @@ actor LocalStore {
         return nil
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: data)
+        var buffer = [UInt8](repeating: 0, count: 64)
+        var index = 0
+        for byte in digest {
+            buffer[index] = hexDigits[Int(byte >> 4)]
+            buffer[index + 1] = hexDigits[Int(byte & 0x0f)]
+            index += 2
+        }
+        return String(decoding: buffer, as: UTF8.self)
+    }
+
+    static func isValidBlobHash(_ hash: String) -> Bool {
+        hash.count == 64 && hash.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || (byte >= 65 && byte <= 70)
+        }
     }
 
     static func document(path: String, contents: String, kind: WorkspaceDocument.Kind) -> WorkspaceDocument {
@@ -498,14 +551,17 @@ actor LocalStore {
         guard isVisible(path), WorkspaceDocument.Kind(path: path) != nil else { throw StorageError.unsafePath(path) }
     }
 
+    static func isOfflineURLError(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        return [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost,
+                .cannotFindHost, .dnsLookupFailed].contains(error.code)
+    }
+
     static func isUnavailable(_ error: Error) -> Bool {
         if let error = error as? StorageError {
             switch error { case .offline, .rootUnavailable, .authenticationRequired: return true; default: break }
         }
-        if let error = error as? URLError {
-            return [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost,
-                    .cannotFindHost, .dnsLookupFailed].contains(error.code)
-        }
+        if isOfflineURLError(error) { return true }
         return (error as? WorkspaceFileStore.Failure) == .unavailableRoot
     }
 }

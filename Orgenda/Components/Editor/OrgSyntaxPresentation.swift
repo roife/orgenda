@@ -3,6 +3,41 @@ import UIKit
 
 @MainActor
 enum OrgSyntaxPresentation {
+    /// Pre-synthesized font variants for one editor pass so bold/italic spans
+    /// never allocate CoreText `UIFontDescriptor` objects per span.
+    struct FontSet {
+        let regular: UIFont
+        let bold: UIFont
+        let italic: UIFont
+        let boldItalic: UIFont
+
+        init(bodyFont: UIFont) {
+            self.regular = bodyFont
+            self.bold = Self.variant(of: bodyFont, adding: .traitBold)
+            self.italic = Self.variant(of: bodyFont, adding: .traitItalic)
+            self.boldItalic = Self.variant(of: bodyFont, adding: [.traitBold, .traitItalic])
+        }
+
+        func font(adding traits: UIFontDescriptor.SymbolicTraits, to current: UIFont) -> UIFont {
+            let isBold = current === bold || current === boldItalic || current.fontDescriptor.symbolicTraits.contains(.traitBold)
+            let isItalic = current === italic || current === boldItalic || current.fontDescriptor.symbolicTraits.contains(.traitItalic)
+            let wantBold = isBold || traits.contains(.traitBold)
+            let wantItalic = isItalic || traits.contains(.traitItalic)
+            switch (wantBold, wantItalic) {
+            case (true, true): return boldItalic
+            case (true, false): return bold
+            case (false, true): return italic
+            case (false, false): return regular
+            }
+        }
+
+        private static func variant(of font: UIFont, adding traits: UIFontDescriptor.SymbolicTraits) -> UIFont {
+            let combined = font.fontDescriptor.symbolicTraits.union(traits)
+            guard let descriptor = font.fontDescriptor.withSymbolicTraits(combined) else { return font }
+            return UIFont(descriptor: descriptor, size: 0)
+        }
+    }
+
     static func bodyFont(compatibleWith traits: UITraitCollection) -> UIFont {
         let bodyDescriptor = UIFontDescriptor.preferredFontDescriptor(
             withTextStyle: .callout,
@@ -24,32 +59,34 @@ enum OrgSyntaxPresentation {
     static func apply(
         _ kind: OrgHighlightKind,
         to textStorage: NSTextStorage,
+        source: NSString,
         range: NSRange,
+        fonts: FontSet,
         colorSchemeContrast: ColorSchemeContrast,
         workflow: WorkspaceConfiguration.Workflow
     ) {
         switch kind {
         case .heading:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.Syntax.heading, range: range)
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .todo:
+            let token = source.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
             textStorage.addAttribute(
                 .foregroundColor,
-                value: workflow.state(textStorage.attributedSubstring(from: range).string
-                    .trimmingCharacters(in: .whitespacesAndNewlines)).map { UIColor(OrgendaTheme.workflowColor($0)) }
+                value: workflow.state(token).map { UIColor(OrgendaTheme.workflowColor($0)) }
                     ?? OrgendaTheme.secondaryInkColor,
                 range: range
             )
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .priority:
             textStorage.addAttribute(
                 .foregroundColor,
-                value: priorityColor(for: textStorage.attributedSubstring(from: range).string),
+                value: priorityColor(for: source.substring(with: range)),
                 range: range
             )
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .tag:
             textStorage.addAttributes(
@@ -62,7 +99,7 @@ enum OrgSyntaxPresentation {
 
         case .planning:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.secondaryInkColor, range: range)
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .timestamp:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.Syntax.timestamp, range: range)
@@ -75,22 +112,22 @@ enum OrgSyntaxPresentation {
 
         case .drawerDelimiter:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.Syntax.property, range: range)
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .clock, .listMarker:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.Syntax.timestamp, range: range)
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .progress:
             textStorage.addAttributes([
                 .foregroundColor: OrgendaTheme.Syntax.progress,
                 .backgroundColor: OrgendaTheme.Syntax.progressBackground(contrast: colorSchemeContrast),
             ], range: range)
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .target, .keyword:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.Syntax.keyword, range: range)
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .math, .macro, .verbatim:
             textStorage.addAttributes([
@@ -100,7 +137,7 @@ enum OrgSyntaxPresentation {
 
         case .comment, .quoteBlock:
             textStorage.addAttribute(.foregroundColor, value: OrgendaTheme.secondaryInkColor, range: range)
-            addFontTraits(.traitItalic, to: textStorage, range: range)
+            addFontTraits(.traitItalic, fonts: fonts, to: textStorage, range: range)
 
         case .link:
             textStorage.addAttributes(
@@ -113,10 +150,10 @@ enum OrgSyntaxPresentation {
             )
 
         case .bold:
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .italic:
-            addFontTraits(.traitItalic, to: textStorage, range: range)
+            addFontTraits(.traitItalic, fonts: fonts, to: textStorage, range: range)
 
         case .underline:
             textStorage.addAttribute(
@@ -153,10 +190,10 @@ enum OrgSyntaxPresentation {
         case .checkbox:
             textStorage.addAttribute(
                 .foregroundColor,
-                value: checkboxColor(for: textStorage.attributedSubstring(from: range).string),
+                value: checkboxColor(for: source.substring(with: range)),
                 range: range
             )
-            addFontTraits(.traitBold, to: textStorage, range: range)
+            addFontTraits(.traitBold, fonts: fonts, to: textStorage, range: range)
 
         case .footnote:
             textStorage.addAttributes(
@@ -169,15 +206,31 @@ enum OrgSyntaxPresentation {
         }
     }
 
-    static func applyWorkflowHeadingColors(_ highlights: [OrgHighlightSpan], to storage: NSTextStorage,
-                                          workflow: WorkspaceConfiguration.Workflow) {
-        let source = storage.string as NSString
-        for span in highlights where span.kind == .heading {
-            let line = source.substring(with: source.lineRange(for: span.range))
-            let tokens = line.split(whereSeparator: \.isWhitespace)
-            guard tokens.count > 1, tokens[0].allSatisfy({ $0 == "*" }),
-                  let state = workflow.state(String(tokens[1])) else { continue }
-            storage.addAttribute(.foregroundColor, value: UIColor(OrgendaTheme.workflowColor(state)), range: span.range)
+    static func applyWorkflowHeadingColors(_ headingRanges: [NSRange], to storage: NSTextStorage,
+                                           source: NSString,
+                                           workflow: WorkspaceConfiguration.Workflow) {
+        var cachedLineLocation = -1
+        var cachedColor: UIColor?
+        for range in headingRanges {
+            let lineRange = source.lineRange(for: range)
+            let color: UIColor?
+            if lineRange.location == cachedLineLocation {
+                color = cachedColor
+            } else {
+                let line = source.substring(with: lineRange)
+                let tokens = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                if tokens.count > 1, tokens[0].allSatisfy({ $0 == "*" }),
+                   let state = workflow.state(String(tokens[1])) {
+                    color = UIColor(OrgendaTheme.workflowColor(state))
+                } else {
+                    color = nil
+                }
+                cachedLineLocation = lineRange.location
+                cachedColor = color
+            }
+            if let color {
+                storage.addAttribute(.foregroundColor, value: color, range: range)
+            }
         }
     }
 
@@ -196,17 +249,17 @@ enum OrgSyntaxPresentation {
 
     private static func addFontTraits(
         _ traits: UIFontDescriptor.SymbolicTraits,
+        fonts: FontSet,
         to textStorage: NSTextStorage,
         range: NSRange
     ) {
         var updates: [(NSRange, UIFont)] = []
         textStorage.enumerateAttribute(.font, in: range) { value, subrange, _ in
-            guard let font = value as? UIFont else { return }
-            let combinedTraits = font.fontDescriptor.symbolicTraits.union(traits)
-            guard let descriptor = font.fontDescriptor.withSymbolicTraits(combinedTraits) else {
-                return
+            let current = (value as? UIFont) ?? fonts.regular
+            let next = fonts.font(adding: traits, to: current)
+            if next !== current {
+                updates.append((subrange, next))
             }
-            updates.append((subrange, UIFont(descriptor: descriptor, size: 0)))
         }
         for (subrange, font) in updates {
             textStorage.addAttribute(.font, value: font, range: subrange)

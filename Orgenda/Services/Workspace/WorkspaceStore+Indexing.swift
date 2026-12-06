@@ -171,9 +171,7 @@ extension WorkspaceStore {
         let nextItems = merging(headings, into: items, refreshedPaths: refreshedPaths)
         let allDocuments = nextDocuments.values
         let indexedJournal = allDocuments.sorted { $0.path < $1.path }.flatMap(\.journalEntries)
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        OrgendaMotion.withoutAnimation {
             if parsedDocuments != nextDocuments { parsedDocuments = nextDocuments }
             if items != nextItems { items = nextItems }
             if journalEntries != indexedJournal { journalEntries = indexedJournal }
@@ -219,17 +217,10 @@ extension WorkspaceStore {
                 id = existingIDs.contains(candidateID) ? UUID() : candidateID
                 existingIDs.insert(id)
             }
-            let item = OrgItem(
-                id: id, title: heading.title, state: heading.state ?? configuration.workflow.initial,
-                kind: heading.tags.contains("event") ? .event
-                    : (heading.tags.contains("note") ? .note : heading.kind),
-                priority: heading.priority, tags: heading.tags,
-                scheduled: heading.scheduled, deadline: heading.deadline, closed: heading.closed,
-                eventDate: heading.eventDate, hasTime: heading.hasTime,
-                durationMinutes: heading.durationMinutes, recurrence: heading.recurrence,
-                body: heading.body, source: heading.source,
-                habitHistory: previous?.habitHistory ?? [], properties: heading.properties,
-                hasWorkflowState: heading.state != nil
+            let item = heading.makeItem(
+                id: id,
+                defaultState: configuration.workflow.initial,
+                habitHistory: previous?.habitHistory ?? []
             )
             if let index { updatedItems[index] = item }
             else { updatedItems.append(item) }

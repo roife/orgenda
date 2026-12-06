@@ -218,15 +218,17 @@ struct ConfigurationSettingsView: View {
             }
             Section {
                 DisclosureGroup("View configuration JSON", isExpanded: $showsJSON) {
-                    ScrollView(.horizontal) {
-                        Text(OrgCodeHighlighting.attributed(
-                            (try? (importedDocument ?? store.configurationDocument).encoded(draft)) ?? "",
-                            language: "json", colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize
-                        ))
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .accessibilityIdentifier("configuration.json")
+                    if showsJSON {
+                        ScrollView(.horizontal) {
+                            Text(OrgCodeHighlighting.attributed(
+                                (try? (importedDocument ?? store.configurationDocument).encoded(draft)) ?? "",
+                                language: "json", colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize
+                            ))
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: true)
+                            .accessibilityIdentifier("configuration.json")
+                        }
                     }
                 }
                 .accessibilityIdentifier("configuration.showJSON")

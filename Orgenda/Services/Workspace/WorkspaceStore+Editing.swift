@@ -8,13 +8,14 @@ extension WorkspaceStore {
     @discardableResult
     func save(_ draft: OrgItem, original baseline: OrgItem? = nil,
               stateNote: String? = nil) -> Bool {
-        let existing = items.first { $0.id == draft.id }
+        let existingIndex = itemIndicesByID[draft.id]
+        let existing = existingIndex.map { items[$0] }
         // An item removed during editing is a conflict, not a new capture.
         guard baseline == nil || existing != nil else { return false }
         var item = normalizedKind(of: draft, replacing: existing)
         item.title = item.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !item.title.isEmpty else { return false }
-        guard let itemIndex = items.firstIndex(where: { $0.id == item.id }) else {
+        guard let itemIndex = existingIndex else {
             appendItem(item)
             return true
         }
@@ -27,7 +28,7 @@ extension WorkspaceStore {
         item = OrgWorkflowOperations.normalized(item, replacing: original, now: .now)
         if configuration.logging.done == .none
             && !original.state.isTerminal && item.state.isTerminal { item.closed = original.closed }
-        if OrgWorkflowOperations.requiresNote(from: original.state, to: item.state),
+        if OrgWorkflowOperations.requiresNote(replacing: original, with: item, logging: configuration.logging),
            stateNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             operationError = String(localized: "Add a note for this state change.")
             return false
@@ -42,11 +43,7 @@ extension WorkspaceStore {
               )
         else { return false }
 
-        var contents = document.contents
-        for edit in edits {
-            guard let updated = try? edit.applied(to: contents) else { return false }
-            contents = updated
-        }
+        guard var contents = try? OrgSourceMutation.apply(edits, to: document.contents) else { return false }
         let logInsertionDelta: Int
         do {
             let priorCount = contents.utf8.count
@@ -62,10 +59,11 @@ extension WorkspaceStore {
         }
 
         // Repair source locations from the current document before rebasing all
-        // items. A second quick edit can then resolve even before indexing finishes.
+        // items in one pass. A second quick edit can then resolve before indexing finishes.
         var nextItems = items
+        let headingsByTitle = Dictionary(grouping: resolved.document.headings, by: \.title)
         for index in nextItems.indices where nextItems[index].source.file == original.source.file {
-            let matches = resolved.document.headings.filter { $0.title == nextItems[index].title }
+            guard let matches = headingsByTitle[nextItems[index].title] else { continue }
             if let heading = matches.first(where: { $0.source.startByte == nextItems[index].source.startByte })
                 ?? (matches.count == 1 ? matches.first : nil) {
                 nextItems[index].source = heading.source
@@ -74,16 +72,20 @@ extension WorkspaceStore {
         let source = resolved.heading.source
         nextItems[itemIndex] = item
         nextItems[itemIndex].source = source
-        rebaseItemSources(&nextItems, in: original.source.file, through: edits, contents: contents)
-        if logInsertionDelta != 0 {
-            let headingStart = nextItems[itemIndex].source.startByte
-            Self.updateItemSources(&nextItems, in: original.source.file, contents: contents) { source in
-                if source.startByte > headingStart {
-                    source.startByte += logInsertionDelta
-                }
-                if source.endByte > headingStart {
-                    source.endByte += logInsertionDelta
-                }
+        var editedHeadingStart = source.startByte
+        for edit in edits {
+            let delta = edit.replacement.utf8.count - (edit.endByte - edit.startByte)
+            if editedHeadingStart >= edit.endByte { editedHeadingStart += delta }
+        }
+        Self.updateItemSources(&nextItems, in: original.source.file, contents: contents) { loc in
+            for edit in edits {
+                let delta = edit.replacement.utf8.count - (edit.endByte - edit.startByte)
+                if loc.startByte >= edit.endByte { loc.startByte += delta }
+                if loc.endByte >= edit.endByte { loc.endByte += delta }
+            }
+            if logInsertionDelta != 0 {
+                if loc.startByte > editedHeadingStart { loc.startByte += logInsertionDelta }
+                if loc.endByte > editedHeadingStart { loc.endByte += logInsertionDelta }
             }
         }
         items = nextItems
@@ -94,13 +96,9 @@ extension WorkspaceStore {
     }
 
     func toggleDone(_ item: OrgItem) {
-        guard var updated = items.first(where: { $0.id == item.id }) else { return }
+        guard var updated = self.item(withID: item.id) else { return }
         operationError = nil
         guard updated.canComplete else { return }
-        let beforeDocuments = documents
-        let beforeItems = items
-        let beforeDirtyPaths = dirtyFilePaths
-        let beforeIndexPaths = pendingDirtyPaths
         let repeatedDate = !updated.state.isTerminal
             ? updated.recurrence.flatMap(OrgRepeater.init).flatMap { repeater in
                 updated.agendaDate.flatMap { repeater.nextDate(afterCompletion: .now, from: $0) }
@@ -129,7 +127,15 @@ extension WorkspaceStore {
             completeRepeatingEvent(updated, nextDate: repeatedDate)
             return
         }
-        updated.state = workflow(for: updated.source.file).toggled(updated.state)
+        // Only snapshot rollback state when advancing a repeating task requires two writes.
+        let rollback: (documents: [WorkspaceDocument], items: [OrgItem], dirty: Set<String>, pendingIndex: Set<String>)?
+        if repeatedDate != nil {
+            rollback = (documents, items, dirtyFilePaths, pendingDirtyPaths)
+        } else {
+            rollback = nil
+        }
+        let fileWorkflow = workflow(for: updated.source.file)
+        updated.state = fileWorkflow.toggled(updated.state)
         if updated.kind == .habit, updated.state.isTerminal {
             updated.habitHistory.append(.now)
         }
@@ -137,18 +143,18 @@ extension WorkspaceStore {
             operationError = operationError ?? String(localized: "The task changed. Reopen it before changing its state.")
             return
         }
-        if let repeatedDate, var repeated = items.first(where: { $0.id == updated.id }) {
-            repeated.state = workflow(for: updated.source.file).toggled(updated.state)
+        if let repeatedDate, var repeated = self.item(withID: updated.id) {
+            repeated.state = fileWorkflow.toggled(updated.state)
             repeated.updateAgendaDate(to: repeatedDate)
             repeated.properties["LAST_REPEAT"] = Date.now.orgTimestamp(active: false, includesTime: true)
-            if !save(repeated) {
-                documents = beforeDocuments
-                items = beforeItems
-                dirtyFilePaths = beforeDirtyPaths
+            if !save(repeated), let rollback {
+                documents = rollback.documents
+                items = rollback.items
+                dirtyFilePaths = rollback.dirty
                 fileSaveTask?.cancel()
                 resetWorkspaceIndex()
-                scheduleWorkspaceRefresh(changedPaths: beforeIndexPaths.union([updated.source.file]), saveFiles: false)
-                if !beforeDirtyPaths.isEmpty { queueFileSave(paths: beforeDirtyPaths) }
+                scheduleWorkspaceRefresh(changedPaths: rollback.pendingIndex.union([updated.source.file]), saveFiles: false)
+                if !rollback.dirty.isEmpty { queueFileSave(paths: rollback.dirty) }
                 operationError = String(localized: "The repeating item could not be advanced safely. Its original source has been kept.")
             }
         }
@@ -157,7 +163,7 @@ extension WorkspaceStore {
     /// Plain calendar events have no task state. Advance and record an occurrence
     /// atomically without adding TODO/DONE, CLOSED, or inferred kind tags.
     private func completeRepeatingEvent(_ original: OrgItem, nextDate: Date) {
-        guard let itemIndex = items.firstIndex(where: { $0.id == original.id }),
+        guard let itemIndex = itemIndicesByID[original.id],
               let document = documentsByPath[original.source.file],
               let resolved = resolvedHeading(for: original),
               matchesSourceValues(original, heading: resolved.heading) else {
@@ -172,9 +178,9 @@ extension WorkspaceStore {
             operationError = String(localized: "The event metadata is ambiguous. Check its properties before completing it.")
             return
         }
-        var contents = document.contents
+        let contents: String
         do {
-            for edit in edits { contents = try edit.applied(to: contents) }
+            contents = try OrgSourceMutation.apply(edits, to: document.contents)
         } catch {
             operationError = String(localized: "The event changed. Reopen it before completing this occurrence.")
             return
@@ -191,7 +197,7 @@ extension WorkspaceStore {
     /// The source viewer shows the actual heading and its own blocks, including
     /// metadata that the form does not expose.
     func exactSource(for item: OrgItem) -> String? {
-        let current = items.first(where: { $0.id == item.id }) ?? item
+        let current = self.item(withID: item.id) ?? item
         guard let resolved = resolvedHeading(for: current),
               let source = documentsByPath[current.source.file]?.contents
         else { return nil }
@@ -285,17 +291,12 @@ extension WorkspaceStore {
         let afterDocument = OrgIndexService.parseSynchronously([candidate], configuration: configuration).first
         if let before = beforeDocument?.headings.last(where: { $0.source.startByte <= node.startByte }),
            let after = afterDocument?.headings.first(where: { $0.source.startByte == before.source.startByte }) {
-            func item(_ heading: IndexedOrgHeading) -> OrgItem {
-                OrgItem(id: UUID(), title: heading.title, state: heading.state ?? configuration.workflow.initial,
-                    kind: heading.kind, priority: heading.priority, tags: heading.tags,
-                    scheduled: heading.scheduled, deadline: heading.deadline, closed: heading.closed,
-                    eventDate: heading.eventDate, hasTime: heading.hasTime, durationMinutes: heading.durationMinutes,
-                    recurrence: heading.recurrence, body: heading.body, source: heading.source,
-                    habitHistory: [], properties: heading.properties)
-            }
+            let defaultState = configuration.workflow.initial
             do {
                 updated = try OrgWorkflowOperations.applyingLogs(to: replacement,
-                    headingStartByte: before.source.startByte, replacing: item(before), with: item(after),
+                    headingStartByte: before.source.startByte,
+                    replacing: before.makeItem(id: UUID(), defaultState: defaultState),
+                    with: after.makeItem(id: UUID(), defaultState: defaultState),
                     originalSource: source, logging: configuration.logging)
             } catch { operationError = error.localizedDescription; return false }
         }

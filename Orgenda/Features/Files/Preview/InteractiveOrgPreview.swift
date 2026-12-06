@@ -26,6 +26,7 @@ struct InteractiveOrgPreview: View {
     /// Final presentation rows, including math grouping, rebuilt only when
     /// the parsed document changes rather than on disclosure or drag updates.
     @State private var previewRows: [OrgPreviewRow] = []
+    @State private var previewRowsRevision: UInt64 = 0
     @State private var outlineCache = OrgPreviewOutline.Cache()
     /// Scroll offset kept outside SwiftUI state: per-frame scroll updates must
     /// not re-evaluate this body.
@@ -58,26 +59,28 @@ struct InteractiveOrgPreview: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                if store.parsedDocuments[path] != nil {
+                if let parsed = store.parsedDocuments[path] {
                     OrgPreviewContent(
                         rows: previewRows,
                         collapsedHeadingIDs: $collapsedHeadingIDs,
                         pendingReplacements: pendingReplacements,
-                        onToggleHeading: toggleHeading,
-                        onEditHeading: presentItemEditor,
-                        onCycleTODO: cycleTODO,
-                        onSetTODO: setTODO,
-                        onToggleCheckbox: toggleCheckbox,
-                        onEditPlanning: presentPlanningEditor,
                         drag: headingDrag,
                         dropTarget: $headingDropTarget,
-                        onBeginDrag: beginHeadingDrag,
-                        onEndDrag: endHeadingDrag,
-                        onMoveHeading: moveHeading,
-                        onRowGeometryChange: updateRowGeometry
+                        actions: OrgPreviewActions(
+                            onToggleHeading: toggleHeading,
+                            onEditHeading: presentItemEditor,
+                            onCycleTODO: cycleTODO,
+                            onSetTODO: setTODO,
+                            onToggleCheckbox: toggleCheckbox,
+                            onEditPlanning: presentPlanningEditor,
+                            onBeginDrag: beginHeadingDrag,
+                            onEndDrag: endHeadingDrag,
+                            onMoveHeading: moveHeading,
+                            onRowGeometryChange: updateRowGeometry
+                        )
                     )
-                    .environment(\.orgWorkflow, store.workflow(for: path))
-                } else if let source = store.documents.first(where: { $0.path == path })?.contents {
+                    .environment(\.orgWorkflow, parsed.workflow)
+                } else if let source = store.documentsByPath[path]?.contents {
                     OrgPreviewFallback(source: source)
                 } else {
                     ContentUnavailableView(
@@ -88,7 +91,7 @@ struct InteractiveOrgPreview: View {
                 }
             }
             .defaultScrollAnchor(
-                store.parsedDocuments[path] == nil && !store.documents.contains(where: { $0.path == path })
+                store.parsedDocuments[path] == nil && store.documentsByPath[path] == nil
                     ? .center : .top,
                 for: .alignment
             )
@@ -129,7 +132,7 @@ struct InteractiveOrgPreview: View {
                 catch { return }
                 highlightedSearchQuery = ""
             }
-            .onChange(of: previewRows.map(\.id)) { _, _ in
+            .onChange(of: previewRowsRevision) { _, _ in
                 if let headingID = requestedHeadingID {
                     revealHeading(headingID, using: proxy)
                 } else if isActive, requestedSourceByte != nil {
@@ -153,6 +156,7 @@ struct InteractiveOrgPreview: View {
         }
         .onChange(of: store.parsedDocuments[path], initial: true) { previous, document in
             previewRows = outlineCache.rows(from: document?.root.children ?? [])
+            previewRowsRevision &+= 1
             // Stable row IDs can retain their geometry when only source offsets move.
             // Refresh the associated source nodes even if no geometry callback fires.
             readingTracker.rows = Dictionary(uniqueKeysWithValues: previewRows.compactMap { row in
@@ -168,13 +172,19 @@ struct InteractiveOrgPreview: View {
             endHeadingDrag()
             reconcilePendingReplacements(with: document)
         }
-        .onChange(of: store.documents.first(where: { $0.path == path })?.contents) { _, source in
+        .onChange(of: store.documentsByPath[path]?.contents) { _, source in
             // Undo can restore the original source before the parser publishes an
             // intermediate revision. Don't leave an optimistic toggle on screen.
+            guard !pendingReplacements.isEmpty else { return }
             guard let source else { pendingReplacements.removeAll(); return }
+            let utf8 = source.utf8
+            let count = utf8.count
             pendingReplacements = pendingReplacements.filter { _, pending in
-                source.utf8.dropFirst(pending.startByte).prefix(pending.replacement.utf8.count)
-                    .elementsEqual(pending.replacement.utf8)
+                let repLen = pending.replacement.utf8.count
+                guard pending.startByte >= 0, pending.startByte + repLen <= count else { return false }
+                let start = utf8.index(utf8.startIndex, offsetBy: pending.startByte)
+                let end = utf8.index(start, offsetBy: repLen)
+                return utf8[start..<end].elementsEqual(pending.replacement.utf8)
             }
         }
         .sheet(item: $editorItem) { item in
@@ -201,7 +211,7 @@ struct InteractiveOrgPreview: View {
     private func beginHeadingDrag(_ id: String) -> String? {
         guard isActive, pendingHeadingMove == nil, pendingReplacements.isEmpty,
               let document = store.parsedDocuments[path],
-              let source = store.documents.first(where: { $0.path == path })?.contents,
+              let source = store.documentsByPath[path]?.contents,
               source.utf8.elementsEqual(document.root.text.utf8) else { return nil }
         let token = UUID().uuidString
         headingDrag = OrgHeadingDrag(token: token, headingID: id, document: document)
@@ -292,10 +302,23 @@ struct InteractiveOrgPreview: View {
     }
 
     private func readingRow(for byte: Int) -> OrgPreviewRow? {
-        let rows = previewRows.filter { $0.node.type != "blank_line" }
-        return rows.first { $0.node.startByte <= byte && byte < $0.node.endByte }
-            ?? rows.filter { $0.node.startByte <= byte }.max { $0.node.startByte < $1.node.startByte }
-            ?? rows.first
+        // Preview rows follow ascending source byte order; scan/binary-search without array allocation.
+        var bestBefore: OrgPreviewRow?
+        var firstNonBlank: OrgPreviewRow?
+        for row in previewRows where row.node.type != "blank_line" {
+            if firstNonBlank == nil { firstNonBlank = row }
+            if row.node.startByte <= byte && byte < row.node.endByte { return row }
+            if row.node.startByte <= byte {
+                if let current = bestBefore {
+                    if row.node.startByte >= current.node.startByte { bestBefore = row }
+                } else {
+                    bestBefore = row
+                }
+            } else if bestBefore != nil {
+                break
+            }
+        }
+        return bestBefore ?? firstNonBlank
     }
 
     private func restoreReadingPosition(using proxy: ScrollViewProxy) {
@@ -438,6 +461,7 @@ struct InteractiveOrgPreview: View {
     }
 
     private func reconcilePendingReplacements(with document: ParsedOrgDocument?) {
+        guard !pendingReplacements.isEmpty else { return }
         guard let document else {
             pendingReplacements.removeAll()
             return

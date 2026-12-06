@@ -43,11 +43,12 @@ struct OrgItemEditor: View {
     }
 
     var body: some View {
+        let fileWorkflow = store.workflow(for: draft.source.file)
         NavigationStack {
-            presentedEditor
+            presentedEditor(workflow: fileWorkflow)
         }
         .environment(\.workspaceConfiguration, store.configuration)
-        .environment(\.orgWorkflow, store.workflow(for: draft.source.file))
+        .environment(\.orgWorkflow, fileWorkflow)
         .disabled(isMoving)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if isMoving {
@@ -64,8 +65,8 @@ struct OrgItemEditor: View {
         .interactiveDismissDisabled(hasChanges || isMoving)
     }
 
-    private var styledEditor: some View {
-        editorForm
+    private func styledEditor(workflow: WorkspaceConfiguration.Workflow) -> some View {
+        editorForm(workflow: workflow)
         .accessibilityIdentifier("item.editor.form")
         .scrollDismissesKeyboard(.interactively)
         .animation(OrgendaMotion.geometryAnimation(.selection, reduceMotion: reduceMotion), value: draft.scheduled != nil)
@@ -96,8 +97,8 @@ struct OrgItemEditor: View {
         }
     }
 
-    private var observedEditor: some View {
-        styledEditor
+    private func observedEditor(workflow: WorkspaceConfiguration.Workflow) -> some View {
+        styledEditor(workflow: workflow)
         .task { if isNew { focusedField = .title } }
         .onChange(of: draft.kind) { _, kind in
             if kind == .event && draft.eventDate == nil {
@@ -107,8 +108,8 @@ struct OrgItemEditor: View {
         }
     }
 
-    private var presentedEditor: some View {
-        observedEditor
+    private func presentedEditor(workflow: WorkspaceConfiguration.Workflow) -> some View {
+        observedEditor(workflow: workflow)
         .alert("Discard changes?", isPresented: $showsDiscardConfirmation) {
             Button("Keep Editing", role: .cancel) {}
             Button("Discard Changes", role: .destructive) { dismiss() }
@@ -163,7 +164,7 @@ struct OrgItemEditor: View {
         }
     }
 
-    private var editorForm: some View {
+    private func editorForm(workflow: WorkspaceConfiguration.Workflow) -> some View {
         Form {
             titleSection
             OrgItemScheduleSection(
@@ -173,7 +174,7 @@ struct OrgItemEditor: View {
             )
             OrgItemDetailsSection(
                 draft: $draft, tagsText: $tagsText, focusedField: $focusedField,
-                workflow: store.workflow(for: draft.source.file)
+                workflow: workflow
             )
             stateNoteSection
             repeatSection
@@ -264,8 +265,11 @@ struct OrgItemEditor: View {
     @ViewBuilder
     private var habitHistorySection: some View {
         if draft.kind == .habit {
+            let calendar = Calendar.autoupdatingCurrent
+            let cutoff = calendar.date(byAdding: .day, value: -27, to: calendar.startOfDay(for: .now)) ?? .distantPast
+            let recentDays = Set(draft.habitHistory.lazy.filter { $0 >= cutoff }.map { $0.orgendaDayKey(in: calendar) })
             Section("28-day history") {
-                HabitHistoryView(completedDates: Set(draft.habitHistory.map(\.orgendaDayKey)))
+                HabitHistoryView(completedDates: recentDays)
             }
         }
     }
@@ -296,8 +300,10 @@ struct OrgItemEditor: View {
             Section {
                 NavigationLink {
                     OrgItemRefileDestinations(
-                        targets: store.refileTargets(for: originalDraft), items: store.items,
-                        isMoving: isMoving, onMove: { target in Task { await moveItem(to: target) } }
+                        store: store,
+                        item: originalDraft,
+                        isMoving: isMoving,
+                        onMove: { target in Task { await moveItem(to: target) } }
                     )
                 } label: {
                     Label("Move to…", systemImage: "folder")
@@ -314,11 +320,11 @@ struct OrgItemEditor: View {
 
     private var requiresStateNote: Bool {
         guard !isNew else { return false }
-        let logging = store.configuration.logging
-        return OrgWorkflowOperations.requiresNote(from: originalDraft.state, to: draft.state)
-            || (originalDraft.state.rawValue != draft.state.rawValue && draft.state.isTerminal && logging.done == .note)
-            || (originalDraft.scheduled != draft.scheduled && logging.reschedule == .note)
-            || (originalDraft.deadline != draft.deadline && logging.redeadline == .note)
+        return OrgWorkflowOperations.requiresNote(
+            replacing: originalDraft,
+            with: draft,
+            logging: store.configuration.logging
+        )
     }
 
     private var canSave: Bool {

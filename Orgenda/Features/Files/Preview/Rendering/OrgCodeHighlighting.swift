@@ -3,13 +3,23 @@ import Highlighter
 
 @MainActor
 enum OrgCodeHighlighting {
-    private static let cache: NSCache<NSString, NSAttributedString> = {
-        let cache = NSCache<NSString, NSAttributedString>()
+    private final class CachedValue: NSObject {
+        let attributed: AttributedString
+        init(_ attributed: AttributedString) { self.attributed = attributed }
+    }
+
+    private static let cache: NSCache<NSString, CachedValue> = {
+        let cache = NSCache<NSString, CachedValue>()
         cache.countLimit = 128
         cache.totalCostLimit = 16 * 1_024 * 1_024
         return cache
     }()
     private static var highlighters: [String: Highlighter] = [:]
+    private static let languageAliases = [
+        "elisp": "lisp",
+        "emacs-lisp": "lisp",
+        "shell-script": "bash",
+    ]
 
     static func attributed(
         _ source: String,
@@ -20,11 +30,13 @@ enum OrgCodeHighlighting {
         let fontSize = OrgPreviewFontMetrics.pointSize(for: .footnote, dynamicTypeSize: dynamicTypeSize)
         let theme = OrgendaTheme.Syntax.codeTheme(for: colorScheme)
         let normalizedLanguage = language?.lowercased()
-        let aliases = ["elisp": "lisp", "emacs-lisp": "lisp", "shell-script": "bash"]
-        let highlightingLanguage = normalizedLanguage.map { aliases[$0] ?? $0 }
+        let highlightingLanguage = normalizedLanguage.map { languageAliases[$0] ?? $0 }
         let highlighterKey = "\(theme)\u{0}\(fontSize)"
-        let key = "\(theme)\u{0}\(fontSize)\u{0}\(highlightingLanguage ?? "")\u{0}\(source)" as NSString
-        if let cached = cache.object(forKey: key) { return AttributedString(cached) }
+        let sourceKey = source.utf8.count > 256
+            ? "\(source.utf8.count):\(LocalStore.digest(Data(source.utf8)))"
+            : source
+        let key = "\(theme)\u{0}\(fontSize)\u{0}\(highlightingLanguage ?? "")\u{0}\(sourceKey)" as NSString
+        if let cached = cache.object(forKey: key) { return cached.attributed }
 
         if highlighters[highlighterKey] == nil, let created = Highlighter() {
             created.setTheme(theme, withFont: "Menlo-Regular", ofSize: fontSize)
@@ -38,7 +50,8 @@ enum OrgCodeHighlighting {
         }
         let mutable = NSMutableAttributedString(attributedString: highlighted)
         mutable.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: mutable.length))
-        cache.setObject(mutable, forKey: key, cost: mutable.length * 16)
-        return AttributedString(mutable)
+        let attributed = AttributedString(mutable)
+        cache.setObject(CachedValue(attributed), forKey: key, cost: mutable.length * 16)
+        return attributed
     }
 }

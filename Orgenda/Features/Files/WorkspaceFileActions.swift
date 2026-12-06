@@ -16,7 +16,7 @@ struct WorkspaceBrowserRow: View {
         NavigationLink(value: document.path) {
             WorkspaceFileRow(
                 document: document, showsPath: showsPath,
-                isPinned: store.pinnedDocumentIDs.contains(document.id),
+                isPinned: store.pinnedDocumentIDSet.contains(document.id),
                 headingCount: store.parsedDocuments[document.path]?.headings.count
             )
         }
@@ -96,7 +96,7 @@ struct WorkspaceBrowserRow: View {
     }
 
     private var pinButton: some View {
-        let isPinned = store.pinnedDocumentIDs.contains(document.id)
+        let isPinned = store.pinnedDocumentIDSet.contains(document.id)
         return Button(isPinned ? String(localized: "Unpin") : String(localized: "Pin"),
                       systemImage: isPinned ? "pin.slash" : "pin") {
             store.toggleDocumentPin(document)
@@ -117,7 +117,7 @@ private struct WorkspaceMoveSheet: View {
             List {
                 Section {
                     destination("", title: store.workspaceName)
-                    ForEach(store.documents.filter { $0.kind == .folder }.sorted { $0.path < $1.path }) { folder in
+                    ForEach(store.documents.filter { $0.kind == .folder }) { folder in
                         destination(folder.path, title: folder.path)
                     }
                 } header: { Text("Move \(transfer.document.title) to") }

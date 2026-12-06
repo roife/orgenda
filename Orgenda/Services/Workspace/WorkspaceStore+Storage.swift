@@ -30,7 +30,7 @@ extension WorkspaceStore {
                     let backend: any RemoteWorkspaceBackend
                     do { backend = try await WebDAVConnectionFactory.restore(connection) }
                     catch { backend = UnavailableStorageBackend(reason: (error as? StorageError) ?? .configuration(error.localizedDescription)) }
-                    let session = try LocalStore(connection: connection, cacheDirectory: storageCacheDirectory, remote: backend)
+                    let session = try await LocalStore.open(connection: connection, cacheDirectory: storageCacheDirectory, remote: backend)
                     try await restoreSession(session, connection: connection, folderURL: nil)
                 } else {
                     var stale = false
@@ -46,7 +46,7 @@ extension WorkspaceStore {
                         // A revoked bookmark cannot prevent reading the last
                         // complete snapshot. This backend never accesses the URL.
                         let unavailable = UnavailableStorageBackend(reason: .configuration(error.localizedDescription))
-                        let session = try LocalStore(connection: connection, cacheDirectory: storageCacheDirectory, remote: unavailable)
+                        let session = try await LocalStore.open(connection: connection, cacheDirectory: storageCacheDirectory, remote: unavailable)
                         try await restoreSession(session, connection: connection, folderURL: nil)
                         return
                     }
@@ -58,7 +58,7 @@ extension WorkspaceStore {
                             restored.bookmark = try url.bookmarkData(options: .minimalBookmark,
                                 includingResourceValuesForKeys: nil, relativeTo: nil)
                         }
-                        let session = try LocalStore(connection: restored, cacheDirectory: storageCacheDirectory, folder: folder)
+                        let session = try await LocalStore.open(connection: restored, cacheDirectory: storageCacheDirectory, folder: folder)
                         try await restoreSession(session, connection: restored, folderURL: access ? url : nil)
                         if stale { defaults.set(try JSONEncoder().encode(restored), forKey: Self.storageConnectionKey) }
                     } catch {
@@ -125,8 +125,8 @@ extension WorkspaceStore {
             if remember {
                 connection.bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
             }
-            let session = try LocalStore(connection: connection, cacheDirectory: storageCacheDirectory,
-                                               folder: WorkspaceFileStore(rootURL: url))
+            let session = try await LocalStore.open(connection: connection, cacheDirectory: storageCacheDirectory,
+                                                    folder: WorkspaceFileStore(rootURL: url))
             let previous = try await replaceStorageSession(session, connection: connection,
                 folderURL: access ? url : nil, defaults: defaults, remember: remember,
                 preservePending: preservePending)
@@ -188,8 +188,8 @@ extension WorkspaceStore {
         do {
             let candidate = try await prepare()
             prepared = candidate
-            let session = try LocalStore(connection: candidate.connection, cacheDirectory: storageCacheDirectory,
-                                               remote: candidate.backend)
+            let session = try await LocalStore.open(connection: candidate.connection, cacheDirectory: storageCacheDirectory,
+                                                    remote: candidate.backend)
             let previous = try await replaceStorageSession(session, connection: candidate.connection,
                                                            preservePending: preservePending)
             if let previous, previous.credentialKey != candidate.connection.credentialKey {
@@ -344,9 +344,13 @@ extension WorkspaceStore {
         if snapshot.isComplete { acceptDiskDocuments(snapshot.documents) }
         else { acceptStorageDelta(snapshot) }
         // Newly saved documents acquire their persistent file ID.
-        pinnedDocumentIDs = pinnedDocumentIDs.map { documentsByPath[$0]?.id ?? $0 }
-        recentDocumentIDs = recentDocumentIDs.map { documentsByPath[$0]?.id ?? $0 }
-        saveFileShortcuts()
+        let nextPinned = pinnedDocumentIDs.map { documentsByPath[$0]?.id ?? $0 }
+        let nextRecent = recentDocumentIDs.map { documentsByPath[$0]?.id ?? $0 }
+        if nextPinned != pinnedDocumentIDs || nextRecent != recentDocumentIDs {
+            pinnedDocumentIDs = nextPinned
+            recentDocumentIDs = nextRecent
+            saveFileShortcuts()
+        }
         if configChanged { scheduleWorkspaceParse() }
         if !syncConflicts.isEmpty { syncState = .conflict(syncConflicts.count) }
         else if !dirtyFilePaths.isEmpty { syncState = .saving }
@@ -393,9 +397,9 @@ extension WorkspaceStore {
         for path in dirtyFilePaths.sorted() {
             guard let contents = documentsByPath[path]?.contents else { continue }
             do {
-                try await localStore.write(path: path, contents: contents, expectedBlob: persistedBlobs[path])
+                let savedBlob = try await localStore.write(path: path, contents: contents, expectedBlob: persistedBlobs[path])
                 guard identity == workspaceFileSessionID else { return }
-                persistedBlobs[path] = LocalStore.digest(Data(contents.utf8))
+                persistedBlobs[path] = savedBlob
                 fileSaveErrors.removeValue(forKey: path)
                 if documentsByPath[path]?.contents.utf8.elementsEqual(contents.utf8) == true {
                     dirtyFilePaths.remove(path)
@@ -534,7 +538,7 @@ extension WorkspaceStore {
         case StorageError.offline: syncState = .offline
         case StorageError.throttled:
             syncState = .failed(error.localizedDescription)
-        case let url as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost].contains(url.code):
+        case _ where LocalStore.isOfflineURLError(error):
             syncState = .offline
         default: syncState = syncConflicts.isEmpty ? .failed(error.localizedDescription) : .conflict(syncConflicts.count)
         }

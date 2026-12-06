@@ -70,10 +70,18 @@ enum JournalFileIndex {
             if heading.level == 1 {
                 // A day heading groups its level-two entries. Its source is
                 // only a card when the day has body text and no such entries.
-                guard !following.prefix(while: { $0.level > 1 }).contains(where: { $0.level == 2 }),
-                      !String(decoding: bytes[heading.endByte..<end], as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                else { continue }
+                guard !following.prefix(while: { $0.level > 1 }).contains(where: { $0.level == 2 }) else { continue }
+                let bodyRange = heading.endByte..<end
+                let hasNonWhitespace = bytes[bodyRange].contains { (byte: UInt8) -> Bool in
+                    byte != 32 && byte != 9 && byte != 10 && byte != 13
+                }
+                guard hasNonWhitespace else { continue }
+                // For non-ASCII whitespace, confirm trimmed content is non-empty.
+                if bytes[bodyRange].contains(where: { $0 >= 0x80 }),
+                   String(decoding: bytes[bodyRange], as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
             }
 
             append(day: day, title: heading.title, bodyStart: heading.endByte,
@@ -120,8 +128,7 @@ enum JournalFileIndex {
         private init?(key: String) {
             let values = key.split(separator: "-").compactMap { Int($0) }
             guard values.count == 3 else { return nil }
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = .autoupdatingCurrent
+            let calendar = Calendar.orgGregorian
             let components = DateComponents(year: values[0], month: values[1], day: values[2])
             guard let date = calendar.date(from: components),
                   calendar.dateComponents([.year, .month, .day], from: date) == components
@@ -136,8 +143,7 @@ enum JournalFileIndex {
             let time = match.output.split(separator: ":").compactMap { Int($0) }
             guard time.count == 2, (0..<24).contains(time[0]), (0..<60).contains(time[1])
             else { return (date, title) }
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = .autoupdatingCurrent
+            let calendar = Calendar.orgGregorian
             let timedDate = calendar.date(bySettingHour: time[0], minute: time[1], second: 0, of: date) ?? date
             let text = title[match.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
             return (timedDate, text.isEmpty ? String(localized: "Journal entry") : text)

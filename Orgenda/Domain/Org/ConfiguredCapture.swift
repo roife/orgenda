@@ -57,8 +57,7 @@ enum ConfiguredCapture {
 
     static func render(_ template: String, answers: [Int: String] = [:], cursorText: String = "",
                        date: Date = .now, link: String = "", selection: String = "", clipboard: String = "") throws -> String {
-        var result = template
-        for expansion in try expansions(in: template).reversed() {
+        let mutations = try expansions(in: template).map { expansion -> OrgSourceMutation in
             let replacement: String
             if let prompt = expansion.prompt {
                 guard let answer = answers[expansion.id] ?? expansion.choices.first else {
@@ -81,24 +80,48 @@ enum ConfiguredCapture {
                     replacement = formatted(date, format: format)
                 }
             }
-            result = try OrgSourceMutation(startByte: expansion.start, endByte: expansion.end, replacement: replacement).applied(to: result)
+            return OrgSourceMutation(startByte: expansion.start, endByte: expansion.end, replacement: replacement)
         }
-        return result
+        return try OrgSourceMutation.apply(mutations, to: template)
     }
 
+    private static let posixWeekdaysShort = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    private static let posixWeekdaysLong = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    private static let posixMonthsShort = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    private static let posixMonthsLong = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
     private static func formatted(_ date: Date, format: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        let mapping = ["Y": "yyyy", "m": "MM", "d": "dd", "H": "HH", "M": "mm", "a": "EEE", "A": "EEEE", "b": "MMM", "B": "MMMM"]
+        let components = Calendar.orgGregorian.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: date)
+        let year = components.year ?? 0
+        let month = components.month ?? 1
+        let day = components.day ?? 1
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+        let weekday = components.weekday ?? 1
+        func twoDigits(_ value: Int) -> String { value < 10 ? "0\(value)" : "\(value)" }
+        func fourDigits(_ value: Int) -> String {
+            if value >= 1000 { return "\(value)" }
+            if value >= 100 { return "0\(value)" }
+            if value >= 10 { return "00\(value)" }
+            return "000\(value)"
+        }
         var result = ""
+        result.reserveCapacity(format.count + 8)
         var directive = false
         for character in format {
             if directive {
-                if let pattern = mapping[String(character)] {
-                    formatter.dateFormat = pattern
-                    result += formatter.string(from: date)
-                } else { result.append(character) }
+                switch character {
+                case "Y": result += fourDigits(year)
+                case "m": result += twoDigits(month)
+                case "d": result += twoDigits(day)
+                case "H": result += twoDigits(hour)
+                case "M": result += twoDigits(minute)
+                case "a": result += posixWeekdaysShort[max(0, min(6, weekday - 1))]
+                case "A": result += posixWeekdaysLong[max(0, min(6, weekday - 1))]
+                case "b": result += posixMonthsShort[max(0, min(11, month - 1))]
+                case "B": result += posixMonthsLong[max(0, min(11, month - 1))]
+                default: result.append(character)
+                }
                 directive = false
             } else if character == "%" { directive = true }
             else { result.append(character) }
@@ -113,7 +136,7 @@ enum ConfiguredCapture {
                           createMissing: Bool = false) throws -> String {
         var outline = template.target.outline
         if template.target.type == .datetree {
-            let calendar = Calendar(identifier: .gregorian)
+            let calendar = Calendar.orgGregorian
             outline += [String(calendar.component(.year, from: date)),
                         formatted(date, format: "%Y-%m"),
                         formatted(date, format: "%Y-%m-%d %A")]
@@ -123,10 +146,9 @@ enum ConfiguredCapture {
         var lower = 0
         var upper = source.utf8.count
         var level = 0
-        func headingLevel(_ node: ParsedOrgNode) -> Int { node.text.prefix(while: { $0 == "*" }).count }
         for title in outline {
             let candidates = headings.filter {
-                $0.startByte >= lower && $0.startByte < upper && headingLevel($0) == level + 1
+                $0.startByte >= lower && $0.startByte < upper && $0.headingLevel == level + 1
                     && $0.child(ofType: "heading_title")?.text.trimmingCharacters(in: .whitespacesAndNewlines) == title
             }
             guard candidates.count <= 1 else { throw ConfigurationFailure(message: "capture: ambiguous target heading \(title).") }
@@ -143,7 +165,7 @@ enum ConfiguredCapture {
             parent = match
             level += 1
             lower = match.endByte
-            upper = headings.first(where: { $0.startByte > match.startByte && headingLevel($0) <= level })?.startByte ?? source.utf8.count
+            upper = headings.first(where: { $0.startByte > match.startByte && $0.headingLevel <= level })?.startByte ?? source.utf8.count
         }
         var insertion = template.prepend ? (parent?.endByte ?? 0) : upper
         if template.prepend, let parent {
@@ -174,11 +196,15 @@ enum ConfiguredCapture {
             // Use the parser so stars inside blocks remain literal.
             let document = WorkspaceDocument(path: "capture.org", title: "", contents: source, kind: .org)
             let parsed = OrgIndexService.parseSynchronously([document])[0]
-            return try parsed.root.children.filter { $0.type == "heading" }.reversed().reduce(source) { result, heading in
-                let count = heading.text.prefix(while: { $0 == "*" }).count
-                return try OrgSourceMutation(startByte: heading.startByte, endByte: heading.startByte + count,
-                                             replacement: String(repeating: "*", count: count + level - 1)).applied(to: result)
+            let mutations = parsed.root.children.filter { $0.type == "heading" }.map { heading in
+                let count = heading.headingLevel
+                return OrgSourceMutation(
+                    startByte: heading.startByte,
+                    endByte: heading.startByte + count,
+                    replacement: String(repeating: "*", count: count + level - 1)
+                )
             }
+            return try OrgSourceMutation.apply(mutations, to: source)
         }
     }
 }

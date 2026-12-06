@@ -68,13 +68,16 @@ struct OrgItemContextPreview: View {
     }
 
     private var habitHistory: some View {
-        VStack(alignment: .leading, spacing: OrgendaSpacing.rowInset) {
+        let calendar = Calendar.autoupdatingCurrent
+        let cutoff = calendar.date(byAdding: .day, value: -27, to: calendar.startOfDay(for: .now)) ?? .distantPast
+        let recentDays = Set(item.habitHistory.lazy.filter { $0 >= cutoff }.map { $0.orgendaDayKey(in: calendar) })
+        return VStack(alignment: .leading, spacing: OrgendaSpacing.rowInset) {
             Text("28-day history")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            HabitHistoryView(completedDates: Set(item.habitHistory.map(\.orgendaDayKey)))
+            HabitHistoryView(completedDates: recentDays)
             HStack {
-                Text(OrgendaDatePresentation.date(.now.adding(days: -27)))
+                Text(OrgendaDatePresentation.date(cutoff))
                 Spacer()
                 Text("Today")
             }

@@ -46,7 +46,7 @@ struct OrgendaCalendarResizeContent<Month: View, Year: View, Weekdays: View, Day
                 let targetX = CGFloat(monthIndex % 3) * (columnWidth + OrgendaSpacing.contentInset)
                 // Match the centered label and miniature in the static year grid.
                 let targetY = CGFloat(monthIndex / 3) * (sizing.yearRowHeight + OrgendaCalendarLayout.yearRowSpacing)
-                    + (sizing.yearRowHeight - sizing.monthLabelHeight - OrgendaSpacing.inlineGap - OrgendaCalendarLayout.miniMonthHeight) / 2
+                    + sizing.miniMonthTopInset
                     + sizing.monthLabelHeight + OrgendaSpacing.inlineGap
                 ZStack(alignment: .topLeading) {
                     Group {
@@ -59,7 +59,7 @@ struct OrgendaCalendarResizeContent<Month: View, Year: View, Weekdays: View, Day
                         }
                     }
                         .frame(width: width, height: sizing.yearHeight, alignment: .top)
-                        .blur(radius: blurRadius)
+                        .blur(radius: blurRadius > 0.05 ? blurRadius : 0)
                         .overlay {
                             OrgendaTheme.background
                                 .opacity(veilOpacity)
@@ -118,11 +118,13 @@ private struct OrgendaCalendarMorphingMonth: View, Equatable {
                 let cellCenter = CGPoint(x: CGFloat(index % 7) * (cellWidth + columnSpacing) + cellWidth / 2,
                                          y: CGFloat(index / 7) * (rowHeight + rowSpacing) + rowHeight / 2)
                 let center = CGPoint(x: cellCenter.x, y: cellCenter.y - 2.5 * (1 - progress))
-                let circle = Path(ellipseIn: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2,
-                                                   width: diameter, height: diameter))
                 if day.isSelected {
+                    let circle = Path(ellipseIn: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2,
+                                                       width: diameter, height: diameter))
                     context.fill(circle, with: .color(OrgendaTheme.accent))
                 } else if day.isToday {
+                    let circle = Path(ellipseIn: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2,
+                                                       width: diameter, height: diameter))
                     context.stroke(circle, with: .color(OrgendaTheme.todayOutline.opacity(1 - progress)), lineWidth: 1.5)
                 }
                 let monthColor = day.isSelected ? OrgendaTheme.onAccent
@@ -164,6 +166,7 @@ final class OrgendaCalendarResizeSnapshot {
         let days: [Day]
     }
     let monthIndex: Int
+    let selectedWeekOffset: CGFloat
     let monthData: Month
     let months: [Month]
     private let sourceMonth: Date
@@ -178,21 +181,60 @@ final class OrgendaCalendarResizeSnapshot {
         self.markedDates = markedDates
         self.calendar = calendar
         today = calendar.startOfDay(for: .now)
-        monthIndex = calendar.component(.month, from: month) - 1
+        let activeMonthIndex = calendar.component(.month, from: month) - 1
+        monthIndex = activeMonthIndex
+        if let monthStart = calendar.dateInterval(of: .month, for: month)?.start,
+           let firstDate = calendar.dateInterval(of: .weekOfYear, for: monthStart)?.start,
+           let selectedWeek = calendar.dateInterval(of: .weekOfYear, for: selectedDate)?.start {
+            let days = calendar.dateComponents([.day], from: firstDate, to: selectedWeek).day ?? 0
+            selectedWeekOffset = CGFloat(min(max(days / 7, 0), OrgendaCalendarLayout.monthRowCount - 1))
+                * (OrgendaDateLayout.dayCellHeight + OrgendaCalendarLayout.monthRowSpacing)
+        } else {
+            selectedWeekOffset = 0
+        }
         let dates = OrgCalendarDates(calendar: calendar)
-        func makeMonth(_ pageMonth: Date) -> Month {
-            return Month(label: pageMonth.formatted(.dateTime.month(.abbreviated)),
-                         days: dates.daysInMonthGrid(for: pageMonth).map { date in
-                let inMonth = calendar.isDate(date, equalTo: pageMonth, toGranularity: .month)
-                return Day(number: String(calendar.component(.day, from: date)), inMonth: inMonth,
-                           isSelected: inMonth && calendar.isDate(date, inSameDayAs: selectedDate),
-                           isToday: inMonth && calendar.isDateInToday(date),
-                           isWeekend: calendar.isDateInWeekend(date),
-                           isMarked: markedDates.contains(date.orgendaDayKey))
+        let selectedMonth = calendar.dateComponents([.era, .year, .month, .day], from: selectedDate)
+        let shortMonths = calendar.shortMonthSymbols
+        func makeMonth(_ pageMonth: Date, monthNumber: Int, includeDecorations: Bool) -> Month {
+            let label = shortMonths.indices.contains(monthNumber - 1)
+                ? shortMonths[monthNumber - 1]
+                : pageMonth.formatted(.dateTime.month(.abbreviated))
+            let isSelectedMonth = selectedMonth.month == monthNumber
+                && calendar.isDate(pageMonth, equalTo: selectedDate, toGranularity: .year)
+            return Month(label: label, days: dates.daysInMonthGrid(for: pageMonth).map { date in
+                let components = calendar.dateComponents([.month, .day], from: date)
+                let inMonth = components.month == monthNumber
+                let dayNumber = components.day ?? 1
+                let isSelected = inMonth && isSelectedMonth && dayNumber == selectedMonth.day
+                if includeDecorations {
+                    return Day(
+                        number: String(dayNumber),
+                        inMonth: inMonth,
+                        isSelected: isSelected,
+                        isToday: inMonth && calendar.isDateInToday(date),
+                        isWeekend: calendar.isDateInWeekend(date),
+                        isMarked: markedDates.contains(date.orgendaDayKey(in: calendar))
+                    )
+                }
+                // Background miniature months never draw today/weekend/marker indicators.
+                return Day(
+                    number: String(dayNumber),
+                    inMonth: inMonth,
+                    isSelected: isSelected,
+                    isToday: false,
+                    isWeekend: false,
+                    isMarked: false
+                )
             })
         }
-        months = (1...12).map { makeMonth(dates.monthInYear($0, year: month)) }
-        monthData = months.indices.contains(monthIndex) ? months[monthIndex] : makeMonth(month)
+        let builtMonths = (1...12).map { number in
+            makeMonth(dates.monthInYear(number, year: month), monthNumber: number,
+                      includeDecorations: number - 1 == activeMonthIndex)
+        }
+        months = builtMonths
+        monthData = builtMonths.indices.contains(activeMonthIndex)
+            ? builtMonths[activeMonthIndex]
+            : makeMonth(month, monthNumber: activeMonthIndex + 1, includeDecorations: true)
     }
 
     func matches(month: Date, selectedDate: Date, markedDates: Set<String>, calendar: Calendar) -> Bool {

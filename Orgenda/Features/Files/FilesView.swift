@@ -91,10 +91,11 @@ struct FilesView: View {
             isTrashPresented = false
             clearSelection()
         }
-        .onChange(of: store.documents.map(\.path)) { _, paths in
+        .onChange(of: store.documentPaths) { _, paths in
             // Implicit folders are valid routes while any descendant remains.
+            let pathSet = Set(paths)
             func containsPath(_ path: String) -> Bool {
-                paths.contains(path) || paths.contains { $0.hasPrefix(path + "/") }
+                pathSet.contains(path) || paths.contains { $0.hasPrefix(path + "/") }
             }
             if let selectedPath, !containsPath(selectedPath) {
                 clearSelection()
@@ -153,7 +154,7 @@ struct FilesView: View {
             .listRowInsets(.horizontal, selection == nil ? OrgendaSpacing.pageMargin : nil)
         }
         .dragContainer(for: WorkspaceFileTransfer.self) { (path: String) -> [WorkspaceFileTransfer] in
-            return store.documents.first { $0.path == path }.map { [store.fileTransfer($0)] } ?? []
+            return store.documentsByPath[path].map { [store.fileTransfer($0)] } ?? []
         }
         .accessibilityIdentifier("files.browser")
         return Group {
@@ -256,11 +257,11 @@ struct FilesView: View {
 
     @ViewBuilder
     private func documentDestination(path: String, onBack: (() -> Void)? = nil) -> some View {
-        if let document = store.documents.first(where: { $0.path == path }),
+        if let document = store.documentsByPath[path],
            document.kind == .folder {
             WorkspaceFolderView(store: store, folder: document) { navigationPath.append($0) }
                 .id(path)
-        } else if store.documents.contains(where: { $0.path.hasPrefix(path + "/") }) {
+        } else if store.documentPaths.contains(where: { $0.hasPrefix(path + "/") }) {
             // Files can have implicit parents. Include those
             // folders in the same navigation hierarchy as disk-backed folders.
             WorkspaceFolderView(store: store, folder: WorkspaceDocument(

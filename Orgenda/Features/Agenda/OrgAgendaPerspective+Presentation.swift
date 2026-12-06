@@ -9,13 +9,7 @@ extension OrgAgendaPerspective {
         }
     }
 
-    var menuTitle: String {
-        switch self {
-        case .agenda: String(localized: "Calendar")
-        case .todos: String(localized: "Unscheduled")
-        default: localizedName
-        }
-    }
+    var menuTitle: String { title }
 
     var symbol: String {
         switch self {

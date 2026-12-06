@@ -3,7 +3,10 @@ import OrgTreeSitter
 
 enum OrgConfiguredHeading {
     static func workflow(in source: String, base: WorkspaceConfiguration.Workflow) -> WorkspaceConfiguration.Workflow {
-        workflow(in: OrgParser().parse(source), base: base)
+        guard source.contains("#+"), source.range(of: "todo:", options: .caseInsensitive) != nil else {
+            return base
+        }
+        return workflow(in: OrgParser().parse(source), base: base)
     }
 
     static func workflow(in tree: OrgSyntaxTree, base: WorkspaceConfiguration.Workflow) -> WorkspaceConfiguration.Workflow {
@@ -50,15 +53,15 @@ enum OrgConfiguredHeading {
 
     /// Reconstruct just the heading metadata; retain inline descendants when
     /// they remain wholly inside the title, preserving Org markup and offsets.
+    /// Headings are strictly top-level document blocks, so non-heading subtrees
+    /// are returned directly without reallocation.
     static func normalize(_ node: ParsedOrgNode, workflow: WorkspaceConfiguration.Workflow) -> ParsedOrgNode {
-        guard node.type == "heading" else {
-            return ParsedOrgNode(id: node.id, type: node.type, text: node.text, startByte: node.startByte,
-                                 endByte: node.endByte, children: node.children.map { normalize($0, workflow: workflow) })
-        }
+        guard node.type == "heading" else { return node }
         let bytes = Array(node.text.utf8)
+        let count = bytes.count
         var position = 0
-        while position < bytes.count && bytes[position] == 42 { position += 1 }
-        while position < bytes.count && [9, 32].contains(bytes[position]) { position += 1 }
+        while position < count && bytes[position] == 42 { position += 1 }
+        while position < count && (bytes[position] == 9 || bytes[position] == 32) { position += 1 }
         var children = node.children.filter { $0.type == "heading_marker" || $0.type == "tag_list" }
         func make(_ type: String, _ start: Int, _ end: Int, children: [ParsedOrgNode] = []) -> ParsedOrgNode {
             ParsedOrgNode(id: "\(node.id):\(type):\(start)", type: type,
@@ -66,20 +69,22 @@ enum OrgConfiguredHeading {
                           startByte: node.startByte + start, endByte: node.startByte + end, children: children)
         }
         let tokenStart = position
-        while position < bytes.count && ![9, 32, 10, 13].contains(bytes[position]) { position += 1 }
+        while position < count {
+            let b = bytes[position]
+            if b == 9 || b == 32 || b == 10 || b == 13 { break }
+            position += 1
+        }
         let token = String(decoding: bytes[tokenStart..<position], as: UTF8.self)
         if workflow.state(token) != nil {
-            while position < bytes.count && [9, 32].contains(bytes[position]) { position += 1 }
+            while position < count && (bytes[position] == 9 || bytes[position] == 32) { position += 1 }
             children.append(make("todo_keyword", tokenStart, position))
         } else { position = tokenStart }
-        let rest = String(decoding: bytes[position...], as: UTF8.self)
-        if let range = rest.range(of: #"^\[#(?:[A-Z]|[0-9]{1,2})\][ \t]*"#, options: .regularExpression) {
-            let end = position + rest[range].utf8.count
-            children.append(make("priority", position, end))
-            position = end
+        if let priorityEnd = Self.matchPriorityEnd(in: bytes, from: position) {
+            children.append(make("priority", position, priorityEnd))
+            position = priorityEnd
         }
-        var end = node.children.first(where: { $0.type == "tag_list" }).map { $0.startByte - node.startByte } ?? bytes.count
-        while end > position && [10, 13].contains(bytes[end - 1]) { end -= 1 }
+        var end = node.children.first(where: { $0.type == "tag_list" }).map { $0.startByte - node.startByte } ?? count
+        while end > position && (bytes[end - 1] == 10 || bytes[end - 1] == 13) { end -= 1 }
         if end > position {
             let inline = node.children.first(where: { $0.type == "heading_title" })?.children.filter {
                 $0.startByte >= node.startByte + position && $0.endByte <= node.startByte + end
@@ -88,5 +93,27 @@ enum OrgConfiguredHeading {
         }
         return ParsedOrgNode(id: node.id, type: node.type, text: node.text, startByte: node.startByte,
                              endByte: node.endByte, children: children.sorted { $0.startByte < $1.startByte })
+    }
+
+    /// Matches `^\[#(?:[A-Z]|[0-9]{1,2})\][ \t]*` directly on UTF-8 bytes.
+    private static func matchPriorityEnd(in bytes: [UInt8], from start: Int) -> Int? {
+        let count = bytes.count
+        guard start + 3 < count, bytes[start] == 91, bytes[start + 1] == 35 else { return nil } // "[#"
+        var cursor = start + 2
+        let first = bytes[cursor]
+        if first >= 65 && first <= 90 { // A-Z
+            cursor += 1
+        } else if first >= 48 && first <= 57 { // 0-9
+            cursor += 1
+            if cursor < count && bytes[cursor] >= 48 && bytes[cursor] <= 57 {
+                cursor += 1
+            }
+        } else {
+            return nil
+        }
+        guard cursor < count && bytes[cursor] == 93 else { return nil } // "]"
+        cursor += 1
+        while cursor < count && (bytes[cursor] == 9 || bytes[cursor] == 32) { cursor += 1 }
+        return cursor
     }
 }

@@ -24,7 +24,7 @@ struct WorkspaceConfiguration: Equatable, Sendable {
 
     @Codable
     @MemberInit
-    struct Workflow: Equatable, Sendable {
+    struct Workflow: Equatable, Hashable, Sendable {
         static let standard: Self = .init()
 
         @Default(ifMissing: [WorkspaceConfiguration.Sequence.standard])
@@ -33,7 +33,7 @@ struct WorkspaceConfiguration: Equatable, Sendable {
         var keywords: [String: WorkspaceConfiguration.Keyword]
         var tokens: [String] { sequences.flatMap { $0.process + $0.terminal } }
         func state(_ token: String) -> OrgWorkflowState? {
-            guard let sequence = sequences.first(where: { ($0.process + $0.terminal).contains(token) }) else { return nil }
+            guard let sequence = sequences.first(where: { $0.process.contains(token) || $0.terminal.contains(token) }) else { return nil }
             let style = keywords[token] ?? Keyword()
             return OrgWorkflowState(token: token, terminal: sequence.terminal.contains(token),
                                     label: style.label, icon: style.icon, color: style.color,
@@ -41,7 +41,7 @@ struct WorkspaceConfiguration: Equatable, Sendable {
         }
         var states: [OrgWorkflowState] { tokens.compactMap(state) }
         func toggled(_ state: OrgWorkflowState) -> OrgWorkflowState {
-            let sequence = sequences.first { ($0.process + $0.terminal).contains(state.rawValue) } ?? sequences[0]
+            let sequence = sequences.first { $0.process.contains(state.rawValue) || $0.terminal.contains(state.rawValue) } ?? sequences[0]
             return self.state(state.isTerminal ? sequence.reopen : sequence.complete)!
         }
         var initial: OrgWorkflowState { state(sequences[0].initial)! }
@@ -49,7 +49,7 @@ struct WorkspaceConfiguration: Equatable, Sendable {
 
     @Codable
     @MemberInit
-    struct Sequence: Equatable, Identifiable, Sendable {
+    struct Sequence: Equatable, Hashable, Identifiable, Sendable {
         static let standard: Self = .init()
 
         @Default(ifMissing: "tasks")
@@ -68,7 +68,7 @@ struct WorkspaceConfiguration: Equatable, Sendable {
 
     @Codable
     @MemberInit
-    struct Keyword: Equatable, Sendable {
+    struct Keyword: Equatable, Hashable, Sendable {
         @Default(ifMissing: "")
         var label: String
         @Default(ifMissing: "")
@@ -82,7 +82,7 @@ struct WorkspaceConfiguration: Equatable, Sendable {
     }
     @Codable
     @MemberInit
-    struct StateLog: Equatable, Sendable {
+    struct StateLog: Equatable, Hashable, Sendable {
         static let standard: Self = .init()
 
         @Default(ifMissing: WorkspaceConfiguration.LogRule.none)
@@ -202,8 +202,9 @@ struct WorkspaceConfiguration: Equatable, Sendable {
             return (sources.isEmpty || sources.contains { Self.matches(path, $0) })
                 && !excluded.contains { Self.matches(path, $0) }
         }
+        private static let slashCharacterSet = CharacterSet(charactersIn: "/")
         static func matches(_ path: String, _ pattern: String) -> Bool {
-            path == pattern || path.hasPrefix(pattern.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/")
+            path == pattern || path.hasPrefix(pattern.trimmingCharacters(in: slashCharacterSet) + "/")
         }
     }
     static let standard = WorkspaceConfiguration()

@@ -4,6 +4,15 @@ import OrgTreeSitter
 /// Presentation derived from the existing syntax tree. Source slices stay in
 /// UTF-8 coordinates; removing visible delimiters never changes edit offsets.
 enum OrgPreviewMarkup {
+    private static let colonSet = CharacterSet(charactersIn: ":")
+    private static let sharedParserLock = NSLock()
+    private static let sharedParser = OrgParser()
+
+    private static func parseInlineTree(_ source: String) -> OrgSyntaxTree {
+        sharedParserLock.lock()
+        defer { sharedParserLock.unlock() }
+        return sharedParser.parse(source)
+    }
     static func attributed(
         _ node: ParsedOrgNode,
         trimSpaces: Bool = false,
@@ -141,7 +150,7 @@ enum OrgPreviewMarkup {
         case "footnote_reference", "inline_footnote", "footnote_definition_marker":
             let raw = node.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = raw.hasPrefix("[fn:") ? String(raw.dropFirst(4).dropLast()) : raw
-            var value = AttributedString("[" + label.trimmingCharacters(in: CharacterSet(charactersIn: ":")) + "]"
+            var value = AttributedString("[" + label.trimmingCharacters(in: colonSet) + "]"
                 + (node.type == "footnote_definition_marker" ? " " : ""))
             value.foregroundColor = Color(uiColor: OrgendaTheme.Syntax.footnote)
             return value
@@ -193,7 +202,7 @@ enum OrgPreviewMarkup {
             guard source.contains("\\") || source.contains("$") else { return [.text(styled)] }
             // Emphasis is a terminal grammar token. Parse its body with the
             // same Org grammar so formulas survive the surrounding style.
-            let body = ParsedOrgNode(OrgParser().parse(source).rootNode, path: node.id)
+            let body = ParsedOrgNode(parseInlineTree(source).rootNode, path: node.id)
             let fragments = renderFragments(body, replacement: nil)
             guard fragments.contains(where: { if case .math = $0 { return true }; return false }) else {
                 return [.text(styled)]

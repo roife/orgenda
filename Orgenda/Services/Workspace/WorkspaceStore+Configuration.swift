@@ -2,8 +2,12 @@ import Foundation
 
 extension WorkspaceStore {
     func workflow(for path: String) -> WorkspaceConfiguration.Workflow {
-        OrgConfiguredHeading.workflow(in: documentsByPath[path]?.contents ?? "",
-                                      base: configuration.workflow)
+        let contents = documentsByPath[path]?.contents ?? ""
+        if let parsed = parsedDocuments[path],
+           parsed.root.text.utf8.elementsEqual(contents.utf8) {
+            return parsed.workflow
+        }
+        return OrgConfiguredHeading.workflow(in: contents, base: configuration.workflow)
     }
 
     @discardableResult
@@ -66,7 +70,7 @@ extension WorkspaceStore {
             let source = try (importedDocument ?? configurationDocument).encoded(value)
             try await localStore.write(path: "config.json", contents: source, expectedContents: configurationSource)
             guard session == workspaceFileSessionID else { return false }
-            let snapshot = try await localStore.snapshot()
+            let snapshot = try await localStore.snapshot(since: appliedStorageRevision)
             guard session == workspaceFileSessionID else { return false }
             applyStorageSnapshot(snapshot)
             if syncConflicts.contains(where: { $0.path == "config.json" }) {

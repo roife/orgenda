@@ -44,10 +44,12 @@ struct ConfiguredCaptureView: View {
         NavigationStack {
             Form {
                 if templates.count > 1 {
+                    let grouped = Dictionary(grouping: templates, by: \.group)
+                    let groupNames = grouped.keys.sorted()
                     Picker("Template", selection: $input.templateID) {
-                        ForEach(Array(Set(templates.map(\.group))).sorted(), id: \.self) { group in
+                        ForEach(groupNames, id: \.self) { group in
                             Section(group.isEmpty ? "Templates" : group) {
-                                ForEach(templates.filter { $0.group == group }) { Text($0.name).tag($0.id) }
+                                ForEach(grouped[group] ?? []) { Text($0.name).tag($0.id) }
                             }
                         }
                     }
@@ -115,7 +117,7 @@ struct ConfiguredCaptureView: View {
             )
             preview = CapturePreview(
                 contents: contents,
-                baseline: store.documents.first { $0.path == template.target.path }?.contents,
+                baseline: store.documentsByPath[template.target.path]?.contents,
                 configurationRevision: store.configurationRevision,
                 workspaceID: store.workspaceFileSessionID
             )

@@ -48,6 +48,17 @@ enum OrgWorkflowOperations {
         from.rawValue != to.rawValue && (to.enterLog == .note || from.leaveLog == .note)
     }
 
+    static func requiresNote(
+        replacing original: OrgItem,
+        with item: OrgItem,
+        logging: WorkspaceConfiguration.Logging
+    ) -> Bool {
+        let doneLog = original.state.rawValue != item.state.rawValue && item.state.isTerminal ? logging.done : .none
+        let dateNote = (original.scheduled != item.scheduled && logging.reschedule == .note)
+            || (original.deadline != item.deadline && logging.redeadline == .note)
+        return requiresNote(from: original.state, to: item.state) || doneLog == .note || dateNote
+    }
+
     static func normalized(_ item: OrgItem, replacing original: OrgItem, now: Date = Date()) -> OrgItem {
         var item = item
         if original.state.rawValue != item.state.rawValue {
@@ -163,9 +174,21 @@ enum OrgWorkflowOperations {
                 if let value = values.first { custom = value }
             }
         }
+        return try resolveArchiveDestination(
+            sourcePath: sourcePath,
+            locationTemplate: custom ?? defaultLocation
+        )
+    }
+
+    /// Pure path & outline resolution for an Org archive location string,
+    /// without parsing Org source (used by both archiving and settings previews).
+    static func resolveArchiveDestination(
+        sourcePath: String,
+        locationTemplate: String
+    ) throws -> OrgArchiveDestination {
         let filename = (sourcePath as NSString).lastPathComponent
         let directory = (sourcePath as NSString).deletingLastPathComponent
-        let location = (custom ?? defaultLocation).replacingOccurrences(of: "%s", with: filename)
+        let location = locationTemplate.replacingOccurrences(of: "%s", with: filename)
         let pieces = location.components(separatedBy: "::")
         guard pieces.count == 2 else { throw Failure.unsafeArchivePath }
         let relative = pieces[0].trimmingCharacters(in: .whitespaces)
@@ -190,16 +213,56 @@ enum OrgWorkflowOperations {
         return OrgArchiveDestination(path: path, outline: outline.isEmpty ? nil : outline)
     }
 
-    static func refileTargets(in documents: [WorkspaceDocument], refilePaths: Set<String>,
-                              maxLevel: Int = 3) -> [OrgRefileTarget] {
-        documents.filter { $0.kind == .org && refilePaths.contains($0.path) }.flatMap { document -> [OrgRefileTarget] in
-            guard let structure = try? Structure(document.contents) else { return [] }
-            return structure.headings.filter { $0.level <= maxLevel }.map { heading in
-                OrgRefileTarget(path: document.path, headingStartByte: heading.start, title: heading.title,
-                                outline: (structure.ancestors(of: heading) + [heading]).map(\.title).joined(separator: "/"),
-                                level: heading.level)
+    static func refileTargets(
+        in documents: [WorkspaceDocument],
+        parsedDocuments: [String: ParsedOrgDocument] = [:],
+        refilePaths: Set<String>,
+        maxLevel: Int = 3
+    ) -> [OrgRefileTarget] {
+        var targets: [OrgRefileTarget] = []
+        for document in documents where document.kind == .org && refilePaths.contains(document.path) {
+            if let parsed = parsedDocuments[document.path],
+               !parsed.hasError,
+               parsed.root.text.utf8.elementsEqual(document.contents.utf8),
+               !parsed.root.children.contains(where: { $0.type == "orphan_drawer_delimiter" }) {
+                var ancestors: [(level: Int, title: String)] = []
+                for node in parsed.root.children where node.type == "heading" {
+                    let level = node.headingLevel
+                    let rawTitle = node.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = String(rawTitle.dropFirst(level)).trimmingCharacters(in: .whitespaces)
+                    while let last = ancestors.last, last.level >= level { ancestors.removeLast() }
+                    if level <= maxLevel {
+                        let outline = (ancestors.map(\.title) + [title]).joined(separator: "/")
+                        targets.append(OrgRefileTarget(
+                            path: document.path,
+                            headingStartByte: node.startByte,
+                            title: title,
+                            outline: outline,
+                            level: level
+                        ))
+                    }
+                    ancestors.append((level, title))
+                }
+                continue
             }
-        }.sorted { $0.path == $1.path ? $0.headingStartByte < $1.headingStartByte : $0.path < $1.path }
+            guard let structure = try? Structure(document.contents) else { continue }
+            var ancestors: [Heading] = []
+            for heading in structure.headings {
+                while let last = ancestors.last, last.level >= heading.level { ancestors.removeLast() }
+                if heading.level <= maxLevel {
+                    let outline = (ancestors.map(\.title) + [heading.title]).joined(separator: "/")
+                    targets.append(OrgRefileTarget(
+                        path: document.path,
+                        headingStartByte: heading.start,
+                        title: heading.title,
+                        outline: outline,
+                        level: heading.level
+                    ))
+                }
+                ancestors.append(heading)
+            }
+        }
+        return targets.sorted { $0.path == $1.path ? $0.headingStartByte < $1.headingStartByte : $0.path < $1.path }
     }
 
     static func refile(
@@ -267,12 +330,16 @@ enum OrgWorkflowOperations {
         if sameFile, let target, target.start >= heading.start && target.start < end { throw Failure.targetInsideSubtree }
         let levelChange = (target.map { $0.level + 1 } ?? 1) - heading.level
         var subtree = String(decoding: source.contents.utf8.dropFirst(heading.start).prefix(end - heading.start), as: UTF8.self)
-        for child in from.headings.filter({ $0.start >= heading.start && $0.start < end }).reversed() {
-            let newLevel = child.level + levelChange
-            subtree = try OrgSourceMutation(startByte: child.start - heading.start,
-                                            endByte: child.start - heading.start + child.level,
-                                            replacement: String(repeating: "*", count: newLevel)).applied(to: subtree)
-        }
+        let levelMutations = from.headings
+            .filter { $0.start >= heading.start && $0.start < end }
+            .map { child in
+                OrgSourceMutation(
+                    startByte: child.start - heading.start,
+                    endByte: child.start - heading.start + child.level,
+                    replacement: String(repeating: "*", count: child.level + levelChange)
+                )
+            }
+        subtree = try OrgSourceMutation.apply(levelMutations, to: subtree)
         if subtree.utf8.last != 10 { subtree += into.newline }
         let prefix = insertion > 0 && destination.contents.utf8.prefix(insertion).last != 10 ? into.newline : ""
         let remove = OrgSourceMutation(startByte: heading.start, endByte: end, replacement: "")
@@ -280,10 +347,7 @@ enum OrgWorkflowOperations {
         var newSource = source
         var newDestination = destination
         if sameFile {
-            let mutations = [remove, insert].sorted {
-                $0.startByte == $1.startByte ? $0.endByte > $1.endByte : $0.startByte > $1.startByte
-            }
-            newSource.contents = try mutations.reduce(source.contents) { try $1.applied(to: $0) }
+            newSource.contents = try OrgSourceMutation.apply([remove, insert], to: source.contents)
             newDestination.contents = newSource.contents
         } else {
             newSource.contents = try remove.applied(to: source.contents)

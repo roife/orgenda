@@ -24,6 +24,22 @@ struct OrgSourceMutation: Hashable, Sendable {
         return result
     }
 
+    /// Applies multiple non-overlapping mutations (in any order) against `source`
+    /// in a single mutable buffer, processing from the highest byte offset downward.
+    static func apply(_ mutations: [OrgSourceMutation], to source: String) throws -> String {
+        guard !mutations.isEmpty else { return source }
+        if mutations.count == 1 { return try mutations[0].applied(to: source) }
+        let ordered = mutations.sorted {
+            $0.startByte == $1.startByte ? $0.endByte > $1.endByte : $0.startByte > $1.startByte
+        }
+        var result = source
+        for mutation in ordered {
+            let range = try validatedRange(in: result, startByte: mutation.startByte, endByte: mutation.endByte)
+            result.replaceSubrange(range, with: mutation.replacement)
+        }
+        return result
+    }
+
     /// Builds a mutation that toggles an Org checkbox token.
     ///
     /// Unchecked becomes checked, checked becomes unchecked, and an
@@ -334,7 +350,7 @@ extension OrgSourceMutation {
         let drawer = drawers.first
         var newLines: [String] = []
         for key in changed {
-            guard key.range(of: #"^[A-Za-z0-9_@#%+.-]+$"#, options: .regularExpression) != nil,
+            guard Self.isValidPropertyKey(key),
                   properties[key]?.contains(where: { $0 == "\n" || $0 == "\r" }) != true else { return false }
             let matching = drawer?.children.filter { node in
                 node.type == "property" && node.children.first { $0.type == "property_name" }?.text.uppercased() == key.uppercased()
@@ -342,8 +358,7 @@ extension OrgSourceMutation {
             guard matching.count <= 1 else { return false }
             if let existing = matching.first {
                 let line = existing.text
-                let prefixEnd = line.range(of: #"^[ \t]*:[^:]+:[ \t]*"#, options: .regularExpression)?.upperBound
-                guard let prefixEnd else { return false }
+                guard let prefixEnd = Self.propertyPrefixEnd(in: line) else { return false }
                 let prefix = String(line[..<prefixEnd])
                 let replacement = properties[key].map { prefix + (prefix.last == ":" ? " " : "") + $0
                     + (line.hasSuffix("\n") ? newline : "") } ?? ""
@@ -365,6 +380,35 @@ extension OrgSourceMutation {
             }
         }
         return true
+    }
+
+    private static func isValidPropertyKey(_ key: String) -> Bool {
+        guard !key.isEmpty else { return false }
+        for byte in key.utf8 {
+            let ok = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+                || byte == 95 || byte == 64 || byte == 35 || byte == 37 || byte == 43 || byte == 46 || byte == 45
+            if !ok { return false }
+        }
+        return true
+    }
+
+    private static func propertyPrefixEnd(in line: String) -> String.Index? {
+        var index = line.startIndex
+        while index < line.endIndex && (line[index] == " " || line[index] == "\t") {
+            index = line.index(after: index)
+        }
+        guard index < line.endIndex && line[index] == ":" else { return nil }
+        index = line.index(after: index)
+        let nameStart = index
+        while index < line.endIndex && line[index] != ":" {
+            index = line.index(after: index)
+        }
+        guard index > nameStart && index < line.endIndex && line[index] == ":" else { return nil }
+        index = line.index(after: index)
+        while index < line.endIndex && (line[index] == " " || line[index] == "\t") {
+            index = line.index(after: index)
+        }
+        return index
     }
 
     private static func appendInsertion(_ text: String, after node: ParsedOrgNode,

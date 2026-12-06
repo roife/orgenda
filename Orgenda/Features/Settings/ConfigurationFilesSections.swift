@@ -5,22 +5,25 @@ struct ConfigurationFilesSections: View {
     @Binding var draft: WorkspaceConfiguration
     @State private var archiveSource: String?
 
-    private var orgPaths: [String] { store.documents.filter { $0.kind == .org }.map(\.path).sorted() }
-    private var directories: [String] { ConfigurationSettingsPreview.directories(in: store.documents) }
-    private var agendaPaths: [String] { ConfigurationSettingsPreview.agendaPaths(in: store.documents, agenda: draft.agenda) }
-    private var archiveExample: String {
-        if let archiveSource, orgPaths.contains(archiveSource) { return archiveSource }
-        return orgPaths.first ?? draft.files.inbox
-    }
-
     var body: some View {
-        Group {
+        let documents = store.documents
+        let orgPaths = documents.filter { $0.kind == .org }.map(\.path)
+        let directories = ConfigurationSettingsPreview.directories(in: documents)
+        let directorySet = Set(directories)
+        let combinedChoices = orgPaths + directories
+        let agendaPaths = ConfigurationSettingsPreview.agendaPaths(in: documents, agenda: draft.agenda)
+        let archiveExample: String = {
+            if let archiveSource, orgPaths.contains(archiveSource) { return archiveSource }
+            return orgPaths.first ?? draft.files.inbox
+        }()
+
+        return Group {
             Section {
                 ConfigurationPathSelectionRow(title: "Included paths", paths: $draft.agenda.sources,
-                                              choices: orgPaths + directories, directories: Set(directories),
+                                              choices: combinedChoices, directories: directorySet,
                                               emptyTitle: "All visible Org files", identifier: "configuration.agenda.sources")
                 ConfigurationPathSelectionRow(title: "Excluded paths", paths: $draft.agenda.excluded,
-                                              choices: orgPaths + directories, directories: Set(directories),
+                                              choices: combinedChoices, directories: directorySet,
                                               emptyTitle: "None", identifier: "configuration.agenda.excluded")
                 DisclosureGroup {
                     if agendaPaths.isEmpty {
@@ -44,7 +47,7 @@ struct ConfigurationFilesSections: View {
                 Text("Default locations")
             }
 
-            archiveSection
+            archiveSection(orgPaths: orgPaths, archiveExample: archiveExample)
 
             Section {
                 ConfigurationPathSelectionRow(title: "Target files", paths: $draft.files.refile,
@@ -59,7 +62,7 @@ struct ConfigurationFilesSections: View {
         }
     }
 
-    private var archiveSection: some View {
+    private func archiveSection(orgPaths: [String], archiveExample: String) -> some View {
         Section {
             Label {
                 Text(LocalizedStringKey(draft.files.archive == WorkspaceConfiguration.standard.files.archive

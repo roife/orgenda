@@ -129,14 +129,19 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
         private var ownsTypingGroup = false
         private var typingTask: Task<Void, Never>?
         private var readingTask: Task<Void, Never>?
+        private struct PresentationAppearance: Equatable {
+            let colorScheme: ColorScheme
+            let dynamicTypeSize: DynamicTypeSize
+            let colorSchemeContrast: ColorSchemeContrast
+            let workflow: WorkspaceConfiguration.Workflow
+        }
+
         private var lastText: String?
         private var lastHighlightRevision: UUID?
         private var presentedBlocks: [String: UUID] = [:]
         private var dirtyPresentationRange: NSRange?
-        private var lastColorScheme: ColorScheme?
-        private var lastDynamicTypeSize: DynamicTypeSize?
-        private var lastColorSchemeContrast: ColorSchemeContrast?
-        private var lastWorkflow: WorkspaceConfiguration.Workflow?
+        private var lastAppearance: PresentationAppearance?
+        private var cachedFontSet: OrgSyntaxPresentation.FontSet?
 
         init(parent: OrgSyntaxTextEditor) {
             self.parent = parent
@@ -261,8 +266,10 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
 
             let newText = textView.text ?? ""
             let sourceChanged = !parent.text.utf8.elementsEqual(newText.utf8)
+            var computedDifference: OrgTextEdit?
             if parent.session != nil, !isApplyingCommand, sourceChanged {
                 let difference = OrgInputCommands.difference(from: parent.text, to: newText)
+                computedDifference = difference
                 let old = (parent.text as NSString).substring(with: difference.range)
                 if textView.undoManager?.groupingLevel == 0 {
                     textView.undoManager?.beginUndoGrouping()
@@ -282,7 +289,11 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
             // current before SwiftUI echoes the binding back, otherwise every
             // keystroke would restyle the whole document using stale spans.
             if let lastText, !lastText.utf8.elementsEqual(newText.utf8) {
-                recordPresentationEdit(OrgInputCommands.difference(from: lastText, to: newText))
+                if let computedDifference, lastText.utf8.elementsEqual(parent.text.utf8) {
+                    recordPresentationEdit(computedDifference)
+                } else {
+                    recordPresentationEdit(OrgInputCommands.difference(from: lastText, to: newText))
+                }
             }
             lastText = newText
             lastTypingSelection = textView.selectedRange
@@ -313,9 +324,13 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
             // delegate updates; SwiftUI will call us again once composition ends.
             guard textView.markedTextRange == nil else { return }
 
-            let appearanceChanged = lastColorScheme != colorScheme
-                || lastDynamicTypeSize != dynamicTypeSize || lastColorSchemeContrast != colorSchemeContrast
-                || lastWorkflow != parent.configuration.workflow
+            let appearance = PresentationAppearance(
+                colorScheme: colorScheme,
+                dynamicTypeSize: dynamicTypeSize,
+                colorSchemeContrast: colorSchemeContrast,
+                workflow: parent.configuration.workflow
+            )
+            let appearanceChanged = lastAppearance != appearance
             let validHighlights = highlights.flatMap {
                 $0.source.utf8.elementsEqual(text.utf8) && $0.baseWorkflow == parent.configuration.workflow ? $0 : nil
             }
@@ -342,7 +357,16 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
             let selectedRange = textView.selectedRange
             let contentOffset = textView.contentOffset
             let textStorage = textView.textStorage
-            let font = OrgSyntaxPresentation.bodyFont(compatibleWith: textView.traitCollection)
+            let fontSet: OrgSyntaxPresentation.FontSet
+            if !appearanceChanged, let cachedFontSet {
+                fontSet = cachedFontSet
+            } else {
+                fontSet = OrgSyntaxPresentation.FontSet(
+                    bodyFont: OrgSyntaxPresentation.bodyFont(compatibleWith: textView.traitCollection)
+                )
+                cachedFontSet = fontSet
+            }
+            let font = fontSet.regular
             let paragraphStyle = NSMutableParagraphStyle()
             paragraphStyle.lineSpacing = 2
             let baseAttributes: [NSAttributedString.Key: Any] = [
@@ -368,32 +392,59 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
                 textStorage.replaceCharacters(in: difference.range, with: difference.replacement)
             }
 
+            let storageLength = textStorage.length
+            let nsSource = textStorage.string as NSString
             var ranges = IndexSet()
             if appearanceChanged {
-                ranges.insert(integersIn: 0..<textStorage.length)
+                ranges.insert(integersIn: 0..<storageLength)
             } else if validHighlights != nil, let dirtyPresentationRange {
-                let lineRange = (text as NSString).lineRange(for: dirtyPresentationRange)
-                ranges.insert(integersIn: Range(lineRange)!)
+                let clamped = OrgSyntaxPresentation.clampedSelection(dirtyPresentationRange, to: storageLength)
+                let lineRange = nsSource.lineRange(for: clamped)
+                if let swiftRange = Range(lineRange) {
+                    ranges.insert(integersIn: swiftRange)
+                }
             }
             let blocks = validHighlights?.blocks ?? []
             let changedBlocks = blocks.filter { block in
-                presentedBlocks[block.id] != block.revision || ranges.intersects(integersIn: Range(block.range)!)
+                guard let blockRange = Range(block.range), blockRange.upperBound <= storageLength else { return false }
+                return presentedBlocks[block.id] != block.revision || ranges.intersects(integersIn: blockRange)
             }
-            for block in changedBlocks { ranges.insert(integersIn: Range(block.range)!) }
+            for block in changedBlocks {
+                if let blockRange = Range(block.range), blockRange.upperBound <= storageLength {
+                    ranges.insert(integersIn: blockRange)
+                }
+            }
             for range in ranges.rangeView {
                 textStorage.setAttributes(baseAttributes, range: NSRange(range))
             }
             if let validHighlights {
-                var applied: [OrgHighlightSpan] = []
+                var headingRanges: [NSRange] = []
                 for block in changedBlocks {
                     for span in block.spans {
                         let range = NSRange(location: block.range.location + span.range.location, length: span.range.length)
-                        OrgSyntaxPresentation.apply(span.kind, to: textStorage, range: range,
-                                                    colorSchemeContrast: colorSchemeContrast, workflow: validHighlights.workflow)
-                        applied.append(OrgHighlightSpan(range: range, kind: span.kind))
+                        guard NSMaxRange(range) <= storageLength else { continue }
+                        OrgSyntaxPresentation.apply(
+                            span.kind,
+                            to: textStorage,
+                            source: nsSource,
+                            range: range,
+                            fonts: fontSet,
+                            colorSchemeContrast: colorSchemeContrast,
+                            workflow: validHighlights.workflow
+                        )
+                        if span.kind == .heading {
+                            headingRanges.append(range)
+                        }
                     }
                 }
-                OrgSyntaxPresentation.applyWorkflowHeadingColors(applied, to: textStorage, workflow: validHighlights.workflow)
+                if !headingRanges.isEmpty {
+                    OrgSyntaxPresentation.applyWorkflowHeadingColors(
+                        headingRanges,
+                        to: textStorage,
+                        source: nsSource,
+                        workflow: validHighlights.workflow
+                    )
+                }
                 presentedBlocks = Dictionary(uniqueKeysWithValues: blocks.map { ($0.id, $0.revision) })
                 dirtyPresentationRange = nil
                 lastHighlightRevision = validHighlights.revision
@@ -407,10 +458,7 @@ struct OrgSyntaxTextEditor: UIViewRepresentable {
             undoManager?.enableUndoRegistration()
 
             lastText = text
-            lastColorScheme = colorScheme
-            lastDynamicTypeSize = dynamicTypeSize
-            lastColorSchemeContrast = colorSchemeContrast
-            lastWorkflow = parent.configuration.workflow
+            lastAppearance = appearance
         }
 
     }

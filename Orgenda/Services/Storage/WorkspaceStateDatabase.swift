@@ -44,7 +44,7 @@ final class WorkspaceStateDatabase {
         guard let queue else { throw StorageError.configuration("The workspace state database is closed.") }
         return try queue.read { db in
             var state = WorkspaceState(identity: identity)
-            if let bytes = try records(db, "meta")["workspace"] {
+            if let bytes = try metaPayload(db) {
                 let saved = try decoder.decode(Meta.self, from: bytes)
                 guard saved.identity == identity else { throw StorageError.configuration("The workspace cache belongs to a different connection.") }
                 state.initialized = saved.initialized
@@ -89,99 +89,166 @@ final class WorkspaceStateDatabase {
         guard let queue else { throw StorageError.configuration("The workspace state database is closed.") }
         // GRDB's write transaction uses BEGIN IMMEDIATE and rolls back on error.
         try queue.write { db in
-            if let saved = try records(db, "meta")["workspace"] {
+            if let saved = try metaPayload(db) {
                 let current = try decoder.decode(Meta.self, from: saved)
                 guard current.revision == previous.commitSequence else {
                     throw StorageError.configuration("Another local session changed this workspace. Reopen it before saving.")
                 }
             }
-            let touched = paths ?? Set(previous.entries.keys).union(next.entries.keys)
-                .union(previous.pending.keys).union(next.pending.keys)
-            for path in touched where next.entries[path] == nil && next.pending[path] == nil {
-                try db.execute(sql: "DELETE FROM files WHERE remote_path = ?", arguments: [path])
-                if let old = previous.pending[path] { try remove(db, "drafts", key: old.fileID.uuidString) }
-            }
-            // Free logical destinations before reassigning any paths. This
-            // handles an aborted move restoring its source while retaining a
-            // draft at the intended destination, independent of Set order.
-            for path in touched {
-                guard next.entries[path] != nil || next.pending[path] != nil,
-                      LocalStore.projectedPath(path, in: next) != LocalStore.projectedPath(path, in: previous),
-                      let id = previous.entries[path]?.fileID ?? previous.pending[path]?.fileID else { continue }
-                let temporary = ".orgenda-state-" + UUID().uuidString
-                try db.execute(sql: "UPDATE files SET path = ?, folded_path = ? WHERE file_id = ?", arguments: [temporary, temporary, id.uuidString])
-            }
-            for path in touched {
-                let entry = next.entries[path]
-                let pending = next.pending[path]
-                guard let id = entry?.fileID ?? pending?.fileID else { continue }
-                let localPath = LocalStore.projectedPath(path, in: next)
-                let previousPath = LocalStore.projectedPath(path, in: previous)
-                if entry != previous.entries[path] || pending?.fileID != previous.pending[path]?.fileID || localPath != previousPath {
-                    let payload = try entry.map { try encoder.encode($0) }
-                    try db.execute(sql: "DELETE FROM files WHERE remote_path = ? AND file_id <> ?", arguments: [path, id.uuidString])
-                    try db.execute(sql: "INSERT INTO files (file_id,path,remote_path,folded_path,payload) VALUES (?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET path=excluded.path,remote_path=excluded.remote_path,folded_path=excluded.folded_path,payload=excluded.payload",
-                        arguments: [id.uuidString, localPath, path, LocalStore.fold(localPath), payload])
-                }
-                if pending != previous.pending[path] {
-                    if let pending { try put(db, "drafts", key: id.uuidString, value: pending) }
-                    else { try remove(db, "drafts", key: id.uuidString) }
-                }
-            }
-            // Remove drafts for deleted files; moved IDs retain their drafts.
-            if paths == nil {
-                let retained = Set(next.pending.values.map(\.fileID))
-                for draft in previous.pending.values where !retained.contains(draft.fileID) { try remove(db, "drafts", key: draft.fileID.uuidString) }
-            }
-            func conflictKey(_ state: WorkspaceState, path: String) -> String {
-                (state.entries[path]?.fileID ?? state.pending[path]?.fileID)?.uuidString ?? "path:" + path
-            }
-            let conflictPaths = paths ?? Set(previous.conflicts.keys).union(next.conflicts.keys)
-            let retainedConflicts = Set(next.conflicts.keys.map { conflictKey(next, path: $0) })
-            let oldConflicts = Dictionary(previous.conflicts.map { (conflictKey(previous, path: $0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
-            for path in conflictPaths {
-                let oldKey = conflictKey(previous, path: path), newKey = conflictKey(next, path: path)
-                if previous.conflicts[path] != nil && !retainedConflicts.contains(oldKey) { try remove(db, "conflicts", key: oldKey) }
-                if let conflict = next.conflicts[path] {
-                    // Renames update the associated files row; the conflict
-                    // payload has no duplicated mutable path.
-                    var old = oldConflicts[newKey]
-                    old?.path = path
-                    if old != conflict {
-                        try put(db, "conflicts", key: newKey, value: StoredConflict(conflict, storeText: storeText))
-                    }
-                }
-            }
-            if paths == nil && next.operations != previous.operations {
-                let retained = Set(next.operations.map(\.id))
-                for operation in previous.operations where !retained.contains(operation.id) { try remove(db, "ops", key: operation.id.uuidString) }
-                let old = Dictionary(uniqueKeysWithValues: previous.operations.map { ($0.id, $0) })
-                for operation in next.operations where old[operation.id] != operation {
-                    try put(db, "ops", key: operation.id.uuidString, value: StoredOperation(operation, storeText: storeText))
-                }
-            }
-            if next.trash != previous.trash {
-                try db.execute(sql: "DELETE FROM trash")
-                for entry in next.trash { try put(db, "trash", key: entry.id.uuidString, value: entry) }
-            }
-            if next.attachments != previous.attachments {
-                for path in Set(previous.attachments.keys).union(next.attachments.keys) where previous.attachments[path] != next.attachments[path] {
-                    if let value = next.attachments[path] { try put(db, "attachments", key: path, value: value) }
-                    else { try remove(db, "attachments", key: path) }
-                }
-            }
+            try syncFilesAndDrafts(db, next: next, previous: previous, paths: paths)
+            try syncConflicts(db, next: next, previous: previous, paths: paths, storeText: storeText)
+            try syncOperations(db, next: next, previous: previous, paths: paths, storeText: storeText)
+            try syncTrash(db, next: next, previous: previous)
+            try syncAttachments(db, next: next, previous: previous)
             try put(db, "meta", key: "workspace", value: Meta(identity: next.identity,
                 initialized: next.initialized, revision: next.commitSequence, lastSync: next.lastSync))
         }
     }
 
+    private func syncFilesAndDrafts(
+        _ db: Database, next: WorkspaceState, previous: WorkspaceState, paths: Set<String>?
+    ) throws {
+        let touched = paths ?? Set(previous.entries.keys).union(next.entries.keys)
+            .union(previous.pending.keys).union(next.pending.keys)
+        guard !touched.isEmpty else { return }
+
+        let deleteFileStmt = try db.cachedStatement(sql: "DELETE FROM files WHERE remote_path = ?")
+        let tempPathStmt = try db.cachedStatement(sql: "UPDATE files SET path = ?, folded_path = ? WHERE file_id = ?")
+        let deleteOtherIDStmt = try db.cachedStatement(sql: "DELETE FROM files WHERE remote_path = ? AND file_id <> ?")
+        let upsertFileStmt = try db.cachedStatement(
+            sql: "INSERT INTO files (file_id,path,remote_path,folded_path,payload) VALUES (?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET path=excluded.path,remote_path=excluded.remote_path,folded_path=excluded.folded_path,payload=excluded.payload"
+        )
+
+        var projectedByPath: [String: (previous: String, next: String)] = [:]
+        projectedByPath.reserveCapacity(touched.count)
+
+        for path in touched {
+            if next.entries[path] == nil && next.pending[path] == nil {
+                try deleteFileStmt.execute(arguments: [path])
+                if let old = previous.pending[path] { try remove(db, "drafts", key: old.fileID.uuidString) }
+                continue
+            }
+            let prevPath = LocalStore.projectedPath(path, in: previous)
+            let nextPath = LocalStore.projectedPath(path, in: next)
+            projectedByPath[path] = (prevPath, nextPath)
+            // Free logical destinations before reassigning any paths. This
+            // handles an aborted move restoring its source while retaining a
+            // draft at the intended destination, independent of Set order.
+            if nextPath != prevPath,
+               let id = previous.entries[path]?.fileID ?? previous.pending[path]?.fileID {
+                let temporary = ".orgenda-state-" + UUID().uuidString
+                try tempPathStmt.execute(arguments: [temporary, temporary, id.uuidString])
+            }
+        }
+
+        for path in touched {
+            let entry = next.entries[path]
+            let pending = next.pending[path]
+            guard let id = entry?.fileID ?? pending?.fileID,
+                  let projected = projectedByPath[path] else { continue }
+            if entry != previous.entries[path] || pending?.fileID != previous.pending[path]?.fileID
+                || projected.next != projected.previous {
+                let payload = try entry.map { try encoder.encode($0) }
+                try deleteOtherIDStmt.execute(arguments: [path, id.uuidString])
+                try upsertFileStmt.execute(
+                    arguments: [id.uuidString, projected.next, path, LocalStore.fold(projected.next), payload]
+                )
+            }
+            if pending != previous.pending[path] {
+                if let pending { try put(db, "drafts", key: id.uuidString, value: pending) }
+                else { try remove(db, "drafts", key: id.uuidString) }
+            }
+        }
+
+        // Remove drafts for deleted files; moved IDs retain their drafts.
+        if paths == nil {
+            let retained = Set(next.pending.values.map(\.fileID))
+            for draft in previous.pending.values where !retained.contains(draft.fileID) {
+                try remove(db, "drafts", key: draft.fileID.uuidString)
+            }
+        }
+    }
+
+    private func syncConflicts(
+        _ db: Database, next: WorkspaceState, previous: WorkspaceState, paths: Set<String>?,
+        storeText: (String) throws -> String
+    ) throws {
+        func conflictKey(_ state: WorkspaceState, path: String) -> String {
+            (state.entries[path]?.fileID ?? state.pending[path]?.fileID)?.uuidString ?? "path:" + path
+        }
+        let conflictPaths = paths ?? Set(previous.conflicts.keys).union(next.conflicts.keys)
+        guard !conflictPaths.isEmpty else { return }
+        let retainedConflicts = Set(next.conflicts.keys.map { conflictKey(next, path: $0) })
+        let oldConflicts = Dictionary(
+            previous.conflicts.map { (conflictKey(previous, path: $0.key), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for path in conflictPaths {
+            let oldKey = conflictKey(previous, path: path), newKey = conflictKey(next, path: path)
+            if previous.conflicts[path] != nil && !retainedConflicts.contains(oldKey) {
+                try remove(db, "conflicts", key: oldKey)
+            }
+            if let conflict = next.conflicts[path] {
+                // Renames update the associated files row; the conflict
+                // payload has no duplicated mutable path.
+                var old = oldConflicts[newKey]
+                old?.path = path
+                if old != conflict {
+                    try put(db, "conflicts", key: newKey, value: StoredConflict(conflict, storeText: storeText))
+                }
+            }
+        }
+    }
+
+    private func syncOperations(
+        _ db: Database, next: WorkspaceState, previous: WorkspaceState, paths: Set<String>?,
+        storeText: (String) throws -> String
+    ) throws {
+        guard paths == nil && next.operations != previous.operations else { return }
+        let retained = Set(next.operations.map(\.id))
+        for operation in previous.operations where !retained.contains(operation.id) {
+            try remove(db, "ops", key: operation.id.uuidString)
+        }
+        let old = Dictionary(uniqueKeysWithValues: previous.operations.map { ($0.id, $0) })
+        for operation in next.operations where old[operation.id] != operation {
+            try put(db, "ops", key: operation.id.uuidString, value: StoredOperation(operation, storeText: storeText))
+        }
+    }
+
+    private func syncTrash(_ db: Database, next: WorkspaceState, previous: WorkspaceState) throws {
+        guard next.trash != previous.trash else { return }
+        let oldByID = Dictionary(uniqueKeysWithValues: previous.trash.map { ($0.id, $0) })
+        let newByID = Dictionary(uniqueKeysWithValues: next.trash.map { ($0.id, $0) })
+        for id in oldByID.keys where newByID[id] == nil {
+            try remove(db, "trash", key: id.uuidString)
+        }
+        for (id, entry) in newByID where oldByID[id] != entry {
+            try put(db, "trash", key: id.uuidString, value: entry)
+        }
+    }
+
+    private func syncAttachments(_ db: Database, next: WorkspaceState, previous: WorkspaceState) throws {
+        guard next.attachments != previous.attachments else { return }
+        for path in Set(previous.attachments.keys).union(next.attachments.keys) where previous.attachments[path] != next.attachments[path] {
+            if let value = next.attachments[path] { try put(db, "attachments", key: path, value: value) }
+            else { try remove(db, "attachments", key: path) }
+        }
+    }
+
+    private func metaPayload(_ db: Database) throws -> Data? {
+        try Data.fetchOne(db, sql: "SELECT payload FROM meta WHERE record_key = 'workspace'")
+    }
+
     private func put<T: Encodable>(_ db: Database, _ table: String, key: String, value: T) throws {
-        try db.execute(sql: "INSERT INTO \(table) (record_key,payload) VALUES (?,?) ON CONFLICT(record_key) DO UPDATE SET payload=excluded.payload",
-                       arguments: [key, try encoder.encode(value)])
+        let stmt = try db.cachedStatement(
+            sql: "INSERT INTO \(table) (record_key,payload) VALUES (?,?) ON CONFLICT(record_key) DO UPDATE SET payload=excluded.payload"
+        )
+        try stmt.execute(arguments: [key, try encoder.encode(value)])
     }
 
     private func remove(_ db: Database, _ table: String, key: String) throws {
-        try db.execute(sql: "DELETE FROM \(table) WHERE record_key = ?", arguments: [key])
+        let stmt = try db.cachedStatement(sql: "DELETE FROM \(table) WHERE record_key = ?")
+        try stmt.execute(arguments: [key])
     }
 
     private func records(_ db: Database, _ table: String) throws -> [String: Data] {

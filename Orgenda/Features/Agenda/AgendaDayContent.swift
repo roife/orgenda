@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AgendaDayContent<Row: View>: View {
     let date: Date
+    var isToday: Bool? = nil
     let dayItems: [OrgItem]
     let journalEntries: [JournalEntry]
     let overdueCount: Int
@@ -13,9 +14,9 @@ struct AgendaDayContent<Row: View>: View {
 
     @ViewBuilder
     var body: some View {
-        let allDayEvents = dayItems.filter { $0.kind == .event && !$0.hasTime }
-        let regularItems = dayItems.filter { !($0.kind == .event && !$0.hasTime) }
-        if Calendar.autoupdatingCurrent.isDateInToday(date), overdueCount > 0 {
+        let partitioned = Self.partition(dayItems)
+        let isTodayDay = isToday ?? Calendar.autoupdatingCurrent.isDateInToday(date)
+        if isTodayDay, overdueCount > 0 {
             Button(action: onShowOverdue) {
                 Text("\(overdueCount) overdue")
                     .font(.subheadline.weight(.semibold))
@@ -33,58 +34,13 @@ struct AgendaDayContent<Row: View>: View {
             .padding(.horizontal, OrgendaSpacing.pageMargin)
         }
 
-        ForEach(allDayEvents) { item in
-            HStack(spacing: OrgendaSpacing.textGap) {
-                if item.canComplete {
-                    Button { onToggle(item) } label: {
-                        Group {
-                            if item.hasWorkflowState {
-                                OrgWorkflowIcon(item.state)
-                            } else {
-                                Image(systemName: "checkmark.circle")
-                                    .foregroundStyle(OrgendaTheme.accentText)
-                            }
-                        }
-                            .font(.system(size: 21, weight: .medium))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Complete this occurrence")
-                    .accessibilityValue(item.hasWorkflowState ? "\(item.title), \(item.state.title)" : item.title)
-                    .accessibilityHint("Record completion and advance to the next occurrence")
-                    .accessibilityIdentifier("agenda.item.complete.\(item.id)")
-                }
-                Button { onOpen(item) } label: {
-                    Text(item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(item.hasWorkflowState ? item.workflowTitleColor : OrgendaTheme.accentText)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, OrgendaSpacing.rowInset)
-                        .padding(.vertical, OrgendaSpacing.compactInset)
-                        .background(item.hasWorkflowState ? OrgendaTheme.tintedBackground(item.workflowTitleColor) : OrgendaTheme.accentSoft,
-                                    in: OrgendaCorners.standard)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-            }
-            .padding(.leading, item.canComplete ? -OrgendaSpacing.rowInset : 0)
-            .buttonStyle(.plain)
-            .contextMenu {
-                if item.canComplete {
-                    Button("Complete this occurrence", systemImage: "checkmark.circle") { onToggle(item) }
-                        .accessibilityIdentifier("agenda.item.completeOccurrence")
-                }
-                Button("Edit", systemImage: "pencil") {
-                    onOpen(item)
-                }
-                Button("Show in File", systemImage: "doc.text.magnifyingglass") { onShowInFile(item) }
-                    .accessibilityIdentifier("agenda.item.showInFile")
-            } preview: {
-                OrgItemContextPreview(item: item)
-            }
-            .accessibilityAction(named: "Show in File") { onShowInFile(item) }
-            .padding(.horizontal, OrgendaSpacing.pageMargin)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        ForEach(partitioned.allDayEvents) { item in
+            AgendaAllDayEventRow(
+                item: item,
+                onToggle: { onToggle(item) },
+                onOpen: { onOpen(item) },
+                onShowInFile: { onShowInFile(item) }
+            )
         }
 
         if dayItems.isEmpty && journalEntries.isEmpty {
@@ -94,7 +50,7 @@ struct AgendaDayContent<Row: View>: View {
                 .padding(.horizontal, OrgendaSpacing.pageMargin)
                 .padding(.vertical, OrgendaSpacing.rowInset)
         } else {
-            ForEach(regularItems) { item in
+            ForEach(partitioned.regularItems) { item in
                 row(item)
                     .padding(.horizontal, OrgendaSpacing.pageMargin)
             }
@@ -107,4 +63,76 @@ struct AgendaDayContent<Row: View>: View {
         }
     }
 
+    private static func partition(_ items: [OrgItem]) -> (allDayEvents: [OrgItem], regularItems: [OrgItem]) {
+        var allDay: [OrgItem] = []
+        var regular: [OrgItem] = []
+        regular.reserveCapacity(items.count)
+        for item in items {
+            if item.kind == .event && !item.hasTime {
+                allDay.append(item)
+            } else {
+                regular.append(item)
+            }
+        }
+        return (allDay, regular)
+    }
+}
+
+private struct AgendaAllDayEventRow: View {
+    let item: OrgItem
+    let onToggle: () -> Void
+    let onOpen: () -> Void
+    let onShowInFile: () -> Void
+
+    var body: some View {
+        HStack(spacing: OrgendaSpacing.textGap) {
+            if item.canComplete {
+                Button(action: onToggle) {
+                    Group {
+                        if item.hasWorkflowState {
+                            OrgWorkflowIcon(item.state)
+                        } else {
+                            Image(systemName: "checkmark.circle")
+                                .foregroundStyle(OrgendaTheme.accentText)
+                        }
+                    }
+                    .font(.system(size: 21, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Complete this occurrence")
+                .accessibilityValue(item.hasWorkflowState ? "\(item.title), \(item.state.title)" : item.title)
+                .accessibilityHint("Record completion and advance to the next occurrence")
+                .accessibilityIdentifier("agenda.item.complete.\(item.id)")
+            }
+            Button(action: onOpen) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(item.hasWorkflowState ? item.workflowTitleColor : OrgendaTheme.accentText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, OrgendaSpacing.rowInset)
+                    .padding(.vertical, OrgendaSpacing.compactInset)
+                    .background(item.hasWorkflowState ? OrgendaTheme.tintedBackground(item.workflowTitleColor) : OrgendaTheme.accentSoft,
+                                in: OrgendaCorners.standard)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+        }
+        .padding(.leading, item.canComplete ? -OrgendaSpacing.rowInset : 0)
+        .buttonStyle(.plain)
+        .contextMenu {
+            if item.canComplete {
+                Button("Complete this occurrence", systemImage: "checkmark.circle", action: onToggle)
+                    .accessibilityIdentifier("agenda.item.completeOccurrence")
+            }
+            Button("Edit", systemImage: "pencil", action: onOpen)
+            Button("Show in File", systemImage: "doc.text.magnifyingglass", action: onShowInFile)
+                .accessibilityIdentifier("agenda.item.showInFile")
+        } preview: {
+            OrgItemContextPreview(item: item)
+        }
+        .accessibilityAction(named: "Show in File", onShowInFile)
+        .padding(.horizontal, OrgendaSpacing.pageMargin)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }

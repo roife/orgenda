@@ -12,7 +12,7 @@ extension LocalStore {
                 let blob = try storeBlob(bytes)
                 var next = state
                 next.attachments[path] = CachedWorkspaceAttachment(blob: blob, revision: nil, remoteID: nil)
-                try commit(next)
+                try commit(next, changedPaths: [])
                 return bytes
             } catch {
                 if Self.isUnavailable(error), let cached = state.attachments[path] {
@@ -44,7 +44,7 @@ extension LocalStore {
             var next = state
             next.attachments[relative] = CachedWorkspaceAttachment(blob: blob, revision: result.file.revision,
                                                              remoteID: result.file.id)
-            try commit(next)
+            try commit(next, changedPaths: [])
             return result.data
         } catch {
             if Self.isUnavailable(error), let cached = state.attachments[relative], cached.remoteID == file.id {

@@ -52,7 +52,8 @@ struct OrgPreviewParagraph: View {
 
     @ViewBuilder
     var body: some View {
-        if timestamps.count == 1, let timestamp = timestamps.first,
+        let collectedTimestamps = collectTimestamps(in: node)
+        if collectedTimestamps.count == 1, let timestamp = collectedTimestamps.first,
            node.text.trimmingCharacters(in: .whitespacesAndNewlines) == timestamp.text,
            let draft = draft(for: timestamp) {
             OrgPreviewPlanningEntryControl(
@@ -62,7 +63,11 @@ struct OrgPreviewParagraph: View {
                 onEdit: { onEdit(timestamp, draft) }
             )
         } else {
-            let fragments = linkedFragments
+            let fragments = linkedFragments(for: collectedTimestamps)
+            let timestampsByStartByte = Dictionary(
+                collectedTimestamps.map { ($0.startByte, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
             Group {
                 if fragments.count == 1, case .math(let expression) = fragments[0], expression.mode == .display {
                     OrgPreviewMathBlock(expression: expression)
@@ -75,7 +80,9 @@ struct OrgPreviewParagraph: View {
                 .textSelection(.enabled)
                 .environment(\.openURL, OpenURLAction { url in
                     if OrgPreviewMarkup.externalURL(url.absoluteString) != nil { return .systemAction }
-                    guard let timestamp = timestamps.first(where: { URL(string: "orgenda-timestamp://edit/\($0.startByte)") == url }),
+                    guard url.scheme == "orgenda-timestamp",
+                          let startByte = Int(url.lastPathComponent),
+                          let timestamp = timestampsByStartByte[startByte],
                           pendingReplacements[timestamp.id] == nil,
                           let draft = draft(for: timestamp) else { return .discarded }
                     onEdit(timestamp, draft)
@@ -86,21 +93,27 @@ struct OrgPreviewParagraph: View {
         }
     }
 
-    private var timestamps: [ParsedOrgNode] {
-        func collect(_ node: ParsedOrgNode) -> [ParsedOrgNode] {
-            if ["timestamp_range", "timestamp", "active_timestamp", "inactive_timestamp"].contains(node.type) {
-                return [node]
+    private func collectTimestamps(in root: ParsedOrgNode) -> [ParsedOrgNode] {
+        var result: [ParsedOrgNode] = []
+        func visit(_ current: ParsedOrgNode) {
+            if ["timestamp_range", "timestamp", "active_timestamp", "inactive_timestamp"].contains(current.type) {
+                result.append(current)
+                return
             }
-            return node.children.flatMap(collect)
+            for child in current.children { visit(child) }
         }
-        return collect(node)
+        visit(root)
+        return result
     }
 
     private func draft(for timestamp: ParsedOrgNode) -> OrgPlanningEntryDraft? {
         OrgPlanningEntryDraft(timestampSource: pendingReplacements[timestamp.id]?.replacement ?? timestamp.text)
     }
 
-    private var linkedFragments: [OrgPreviewInlineFragment] {
+    private func linkedFragments(for timestamps: [ParsedOrgNode]) -> [OrgPreviewInlineFragment] {
+        guard !timestamps.isEmpty else {
+            return OrgPreviewMarkup.fragments(node)
+        }
         let timestampIDs = Set(timestamps.map(\.id))
         return OrgPreviewMarkup.fragments(node) { timestamp in
             guard timestampIDs.contains(timestamp.id) else { return nil }

@@ -5,30 +5,40 @@ struct PendingSourceReplacement {
     let expected: String
     let replacement: String
 }
-struct OrgPreviewContent: View {
-    let rows: [OrgPreviewRow]
-    @Binding var collapsedHeadingIDs: Set<String>
-    let pendingReplacements: [String: PendingSourceReplacement]
+
+/// Bundles interactive callbacks threaded from `InteractiveOrgPreview` through
+/// `OrgPreviewContent` and `OrgPreviewRowView`.
+struct OrgPreviewActions {
     let onToggleHeading: (String) -> Void
     let onEditHeading: (ParsedOrgNode) -> Void
     let onCycleTODO: (ParsedOrgNode) -> Void
     let onSetTODO: (ParsedOrgNode, OrgWorkflowState) -> Void
     let onToggleCheckbox: (ParsedOrgNode) -> Void
     let onEditPlanning: (ParsedOrgNode, OrgPlanningEntryDraft) -> Void
-    let drag: OrgHeadingDrag?
-    @Binding var dropTarget: OrgHeadingDrop?
     let onBeginDrag: (String) -> String?
     let onEndDrag: () -> Void
     let onMoveHeading: (String, String, OrgHeadingPlacement) -> Bool
     let onRowGeometryChange: (OrgPreviewRow, CGRect?) -> Void
+}
+
+struct OrgPreviewContent: View {
+    let rows: [OrgPreviewRow]
+    @Binding var collapsedHeadingIDs: Set<String>
+    let pendingReplacements: [String: PendingSourceReplacement]
+    let drag: OrgHeadingDrag?
+    @Binding var dropTarget: OrgHeadingDrop?
+    let actions: OrgPreviewActions
 
     var body: some View {
-        let visibleRows = rows.filter {
-            $0.node.type != "blank_line" && $0.parentHeadingIDs.allSatisfy {
-                !collapsedHeadingIDs.contains($0)
+        let visibleRows = collapsedHeadingIDs.isEmpty
+            ? rows.filter { $0.node.type != "blank_line" }
+            : rows.filter {
+                $0.node.type != "blank_line" && $0.parentHeadingIDs.allSatisfy {
+                    !collapsedHeadingIDs.contains($0)
+                }
             }
-        }
-        let targetRow = rows.first { $0.id == dropTarget?.headingID }
+        let firstVisibleID = visibleRows.first?.id
+        let targetRow = dropTarget.flatMap { target in rows.first { $0.id == target.headingID } }
         let afterTargetID = dropTarget.flatMap { target in
             visibleRows.last { row in
                 (row.id == target.headingID || row.parentHeadingIDs.contains(target.headingID))
@@ -42,46 +52,34 @@ struct OrgPreviewContent: View {
                     row: row,
                     isCollapsed: collapsedHeadingIDs.contains(row.id),
                     pendingReplacements: pendingReplacements,
-                    onToggleHeading: onToggleHeading,
-                    onEditHeading: onEditHeading,
-                    onCycleTODO: onCycleTODO,
-                    onSetTODO: onSetTODO,
-                    onToggleCheckbox: onToggleCheckbox,
-                    onEditPlanning: onEditPlanning,
-                    onBeginDrag: { onBeginDrag(row.id) },
-                    onEndDrag: onEndDrag
+                    actions: actions,
+                    canDrag: true
                 )
                 .modifier(OrgHeadingDropModifier(
                     headingID: row.headingLevel == nil ? nil : row.id,
                     parentHeadingIDs: row.parentHeadingIDs, drag: drag, target: $dropTarget,
                     onMove: { target, placement in
                         guard let drag else { return false }
-                        return onMoveHeading(drag.headingID, target, placement)
+                        return actions.onMoveHeading(drag.headingID, target, placement)
                     }
                 ))
                 .accessibilityActions {
                     if row.headingLevel != nil {
-                        let siblings = rows.filter {
-                            $0.headingLevel == row.headingLevel && $0.parentHeadingIDs == row.parentHeadingIDs
+                        if let previousSiblingID = row.previousSiblingID {
+                            Button("Move up") { _ = actions.onMoveHeading(row.id, previousSiblingID, .before) }
+                            Button("Indent") { _ = actions.onMoveHeading(row.id, previousSiblingID, .child) }
                         }
-                        if let index = siblings.firstIndex(where: { $0.id == row.id }) {
-                            if index > 0 {
-                                Button("Move up") { _ = onMoveHeading(row.id, siblings[index - 1].id, .before) }
-                                Button("Indent") { _ = onMoveHeading(row.id, siblings[index - 1].id, .child) }
-                            }
-                            if index + 1 < siblings.count {
-                                Button("Move down") { _ = onMoveHeading(row.id, siblings[index + 1].id, .after) }
-                            }
+                        if let nextSiblingID = row.nextSiblingID {
+                            Button("Move down") { _ = actions.onMoveHeading(row.id, nextSiblingID, .after) }
                         }
                         if let parentID = row.parentHeadingIDs.last {
-                            Button("Outdent") { _ = onMoveHeading(row.id, parentID, .after) }
+                            Button("Outdent") { _ = actions.onMoveHeading(row.id, parentID, .after) }
                         }
                     }
                 }
                 .opacity(drag.map { row.id == $0.headingID || row.parentHeadingIDs.contains($0.headingID) } == true ? 0.4 : 1)
                 .padding(.leading, row.indentation)
-                .padding(.top, row.id == rows.first(where: { $0.node.type != "blank_line" })?.id
-                    ? 0 : row.spacingBefore)
+                .padding(.top, row.id == firstVisibleID ? 0 : row.spacingBefore)
                 .background {
                     if dropTarget?.placement == .child && row.id == dropTarget?.headingID {
                         OrgendaCorners.standard
@@ -111,9 +109,9 @@ struct OrgPreviewContent: View {
                 .onGeometryChange(for: CGRect.self) { geometry in
                     geometry.frame(in: .named("org.preview.content"))
                 } action: { frame in
-                    onRowGeometryChange(row, frame)
+                    actions.onRowGeometryChange(row, frame)
                 }
-                .onDisappear { onRowGeometryChange(row, nil) }
+                .onDisappear { actions.onRowGeometryChange(row, nil) }
                 .id(row.id)
             }
         }
@@ -124,21 +122,14 @@ struct OrgPreviewContent: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .coordinateSpace(name: "org.preview.content")
     }
-
 }
 
 private struct OrgPreviewRowView: View {
     let row: OrgPreviewRow
     let isCollapsed: Bool
     let pendingReplacements: [String: PendingSourceReplacement]
-    let onToggleHeading: (String) -> Void
-    let onEditHeading: (ParsedOrgNode) -> Void
-    let onCycleTODO: (ParsedOrgNode) -> Void
-    let onSetTODO: (ParsedOrgNode, OrgWorkflowState) -> Void
-    let onToggleCheckbox: (ParsedOrgNode) -> Void
-    let onEditPlanning: (ParsedOrgNode, OrgPlanningEntryDraft) -> Void
-    let onBeginDrag: () -> String?
-    let onEndDrag: () -> Void
+    let actions: OrgPreviewActions
+    let canDrag: Bool
 
     @ViewBuilder
     var body: some View {
@@ -151,19 +142,19 @@ private struct OrgPreviewRowView: View {
                 isCollapsed: isCollapsed,
                 todoOverride: row.node.todoNode.flatMap { pendingReplacements[$0.id]?.replacement },
                 isTODOUpdating: row.node.todoNode.map { pendingReplacements[$0.id] != nil } ?? false,
-                onToggleDisclosure: { onToggleHeading(row.id) },
-                onEdit: { onEditHeading(row.node) },
-                onCycleTODO: onCycleTODO,
-                onSetTODO: onSetTODO,
-                onBeginDrag: onBeginDrag,
-                onEndDrag: onEndDrag
+                onToggleDisclosure: { actions.onToggleHeading(row.id) },
+                onEdit: { actions.onEditHeading(row.node) },
+                onCycleTODO: actions.onCycleTODO,
+                onSetTODO: actions.onSetTODO,
+                onBeginDrag: { canDrag ? actions.onBeginDrag(row.id) : nil },
+                onEndDrag: actions.onEndDrag
             )
         case "list_item":
             OrgPreviewListItem(
                 node: row.node,
                 checkboxOverride: row.node.checkboxNode.flatMap { pendingReplacements[$0.id]?.replacement },
                 isCheckboxUpdating: row.node.checkboxNode.map { pendingReplacements[$0.id] != nil } ?? false,
-                onToggleCheckbox: onToggleCheckbox
+                onToggleCheckbox: actions.onToggleCheckbox
             )
         case "table":
             OrgPreviewTable(node: row.node)
@@ -183,13 +174,13 @@ private struct OrgPreviewRowView: View {
             OrgPreviewPlanning(
                 node: row.node,
                 pendingReplacements: pendingReplacements,
-                onEdit: onEditPlanning
+                onEdit: actions.onEditPlanning
             )
         case "paragraph", "paragraph_group":
             OrgPreviewParagraph(
                 node: row.node,
                 pendingReplacements: pendingReplacements,
-                onEdit: onEditPlanning
+                onEdit: actions.onEditPlanning
             )
         case "latex_block":
             OrgPreviewMathBlock(expression: OrgMathExpression(row.node))
@@ -228,14 +219,8 @@ private struct OrgPreviewRowView: View {
                     row: child,
                     isCollapsed: false,
                     pendingReplacements: pendingReplacements,
-                    onToggleHeading: onToggleHeading,
-                    onEditHeading: onEditHeading,
-                    onCycleTODO: onCycleTODO,
-                    onSetTODO: onSetTODO,
-                    onToggleCheckbox: onToggleCheckbox,
-                    onEditPlanning: onEditPlanning,
-                    onBeginDrag: { nil },
-                    onEndDrag: onEndDrag
+                    actions: actions,
+                    canDrag: false
                 )
                 .padding(.top, child.id == children.first?.id ? 0 : child.spacingBefore)
             }

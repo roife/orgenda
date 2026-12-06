@@ -7,9 +7,11 @@ extension LocalStore {
         guard !isSynchronizing, !isPerformingFileOperation else { throw StorageError.busy }
         isSynchronizing = true
         defer { isSynchronizing = false }
-        if mode == .full || !state.initialized || !state.operations.isEmpty {
-            try await refreshFromSource(paths: state.operations.isEmpty ? paths : nil)
+        let didRefresh = mode == .full || !state.initialized || !state.operations.isEmpty
+        if didRefresh {
+            try await refreshFromSource(paths: state.operations.isEmpty ? paths : nil, markSynced: state.operations.isEmpty && state.pending.isEmpty)
         }
+        var didMutateAfterRefresh = false
         while let operation = state.operations.first {
             let uploaded = try await pushPending(under: operation.sourcePath)
             guard let operationIndex = state.operations.firstIndex(where: { $0.id == operation.id }) else { continue }
@@ -23,12 +25,16 @@ extension LocalStore {
             isPerformingFileOperation = true
             defer { isPerformingFileOperation = false }
             try await finishFileOperation()
+            didMutateAfterRefresh = true
         }
-        _ = try await pushPending()
+        let pushed = try await pushPending()
+        if !pushed.isEmpty { didMutateAfterRefresh = true }
         if let path = sourceErrors.keys.sorted().first { throw StorageError.configuration(path + ": " + (sourceErrors[path] ?? "")) }
-        var next = state
-        next.lastSync = .now
-        try commit(next, changedPaths: [])
+        if !didRefresh || didMutateAfterRefresh || state.lastSync == nil {
+            var next = state
+            next.lastSync = .now
+            try commit(next, changedPaths: [])
+        }
         if let conflict = state.conflicts.keys.min() { throw StorageError.conflict(conflict) }
         try? collectUnreferencedBlobsIfNeeded()
     }
@@ -114,7 +120,7 @@ extension LocalStore {
 
     /// Stage a complete, readable snapshot before changing the state. Any
     /// enumeration/download error leaves the previous complete snapshot intact.
-    func refreshFromSource(paths: Set<String>? = nil) async throws {
+    func refreshFromSource(paths: Set<String>? = nil, markSynced: Bool = false) async throws {
         var staged: [String: WorkspaceFileRecord] = [:]
         var quarantined = Set<String>()
         sourceErrors = [:]
@@ -250,6 +256,9 @@ extension LocalStore {
                     detectedAt: next.conflicts[path]?.detectedAt ?? .now, remoteModifiedAt: incoming?.file.modifiedAt)
             }
         }
+        if markSynced && sourceErrors.isEmpty {
+            next.lastSync = .now
+        }
         try commit(next)
     }
 
@@ -358,7 +367,7 @@ extension LocalStore {
                 guard created.path == parent, created.isDirectory else { throw StorageError.invalidResponse }
                 var next = state
                 next.entries[parent] = WorkspaceFileRecord(file: created, blob: nil)
-                try commit(next)
+                try commit(next, changedPaths: [parent])
             }
         }
     }

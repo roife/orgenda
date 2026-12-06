@@ -63,4 +63,14 @@ enum OrgendaMotion {
         )
     }
 
+    /// Executes `body` inside a SwiftUI transaction with animations disabled.
+    static func withoutAnimation<Result>(
+        isContinuous: Bool = false,
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        var transaction = Transaction(animation: nil)
+        transaction.isContinuous = isContinuous
+        transaction.disablesAnimations = true
+        return try withTransaction(transaction, body)
+    }
 }

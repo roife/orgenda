@@ -33,6 +33,33 @@ extension ParsedOrgNode {
     var todoNode: ParsedOrgNode? { child(ofType: "todo_keyword") }
     var checkboxNode: ParsedOrgNode? { child(ofType: "checkbox") }
 
+    /// Leading heading stars count (`*` = 1, `**` = 2, ...).
+    var headingLevel: Int {
+        var count = 0
+        for byte in text.utf8 {
+            if byte == 42 { count += 1 } else { break }
+        }
+        return count
+    }
+
+    /// Tags extracted from a heading's `tag_list` child.
+    var parsedTags: [String] {
+        guard let raw = child(ofType: "tag_list")?.text else { return [] }
+        return raw.split(separator: ":")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Uppercased property dictionary from a `property_drawer` node.
+    var parsedProperties: [String: String] {
+        children.reduce(into: [String: String]()) { result, property in
+            guard property.type == "property",
+                  let name = property.child(ofType: "property_name")?.text else { return }
+            result[name.uppercased()] = property.child(ofType: "property_value")?.text
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+    }
+
     var descendantsByID: [String: ParsedOrgNode] {
         var result: [String: ParsedOrgNode] = [:]
         func collect(_ node: ParsedOrgNode) {
@@ -67,6 +94,34 @@ struct IndexedOrgHeading: Hashable, Sendable {
         if tags.contains("note") { return .note }
         return .task
     }
+
+    func makeItem(
+        id: UUID,
+        defaultState: OrgWorkflowState,
+        habitHistory: [Date] = []
+    ) -> OrgItem {
+        OrgItem(
+            id: id,
+            title: title,
+            state: state ?? defaultState,
+            kind: tags.contains("event") ? .event
+                : (tags.contains("note") ? .note : kind),
+            priority: priority,
+            tags: tags,
+            scheduled: scheduled,
+            deadline: deadline,
+            closed: closed,
+            eventDate: eventDate,
+            hasTime: hasTime,
+            durationMinutes: durationMinutes,
+            recurrence: recurrence,
+            body: body,
+            source: source,
+            habitHistory: habitHistory,
+            properties: properties,
+            hasWorkflowState: state != nil
+        )
+    }
 }
 
 struct ParsedOrgDocument: Identifiable, Hashable, Sendable {
@@ -76,13 +131,21 @@ struct ParsedOrgDocument: Identifiable, Hashable, Sendable {
     let headings: [IndexedOrgHeading]
     let journalEntries: [JournalEntry]
     let hasError: Bool
+    let workflow: WorkspaceConfiguration.Workflow
 
-    init(path: String, root: ParsedOrgNode, headings: [IndexedOrgHeading], hasError: Bool,
-         journalEntries: [JournalEntry] = []) {
+    init(
+        path: String,
+        root: ParsedOrgNode,
+        headings: [IndexedOrgHeading],
+        hasError: Bool,
+        journalEntries: [JournalEntry] = [],
+        workflow: WorkspaceConfiguration.Workflow = .standard
+    ) {
         self.path = path
         self.root = root
         self.headings = headings
         self.journalEntries = journalEntries
         self.hasError = hasError
+        self.workflow = workflow
     }
 }

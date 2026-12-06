@@ -17,16 +17,21 @@ struct OrgPreviewHeading: View {
     let onBeginDrag: () -> String?
     let onEndDrag: () -> Void
 
+    private static let priorityTrimSet = CharacterSet(charactersIn: "[#]")
+
     var body: some View {
+        // Compute inline markup, plain title, tags, and priority once per body pass
+        // instead of re-parsing 6× across subviews and accessibility modifiers.
+        let presentation = HeadingPresentation(node: node, todoOverride: todoOverride, workflow: workflow)
         HStack(alignment: .previewHeadingFirstLineCenter, spacing: OrgendaSpacing.textGap) {
-            disclosureControl
+            disclosureControl(title: presentation.plainTitle)
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .previewHeadingFirstLineCenter, spacing: OrgendaSpacing.compactInset) {
                     if let todoNode = node.todoNode {
-                        todoControl(todoNode)
+                        todoControl(todoNode, title: presentation.plainTitle)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    OrgPreviewRichText(fragments: titleFragments, textStyle: titleTextStyle)
+                    OrgPreviewRichText(fragments: presentation.titleFragments, textStyle: titleTextStyle)
                         .font(headingFont)
                         .fixedSize(horizontal: false, vertical: true)
                         .layoutPriority(1)
@@ -38,7 +43,7 @@ struct OrgPreviewHeading: View {
                                 + dimensions[.firstTextBaseline]) / 2
                         }
                         .contentShape(Rectangle())
-                        .accessibilityAction(named: Text("Edit \(title)"), onEdit)
+                        .accessibilityAction(named: Text("Edit \(presentation.plainTitle)"), onEdit)
                         .accessibilityIdentifier("org.preview.heading.title.\(node.startByte)")
                         .background {
                             GeometryReader { geometry in
@@ -49,23 +54,23 @@ struct OrgPreviewHeading: View {
                             }
                         }
                         .onTapGesture {
-                            if !titleContainsImage { onEdit() }
+                            if !presentation.titleContainsImage { onEdit() }
                         }
                         .modifier(OrgHeadingDragSource(
                             headingID: node.id, onBegin: onBeginDrag, onEnd: onEndDrag,
-                            isEnabled: !titleContainsImage
+                            isEnabled: !presentation.titleContainsImage
                         ))
                 }
                 .padding(.top, node.todoNode == nil ? OrgendaSpacing.rowInset : 0)
-                if priority != nil || !tags.isEmpty {
+                if presentation.priority != nil || !presentation.tags.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: OrgendaSpacing.rowInset) {
-                            priorityBadge
-                            tagText.fixedSize()
+                            priorityBadge(presentation.priority)
+                            tagText(presentation.tags).fixedSize()
                         }
                         VStack(alignment: .leading, spacing: 0) {
-                            priorityBadge
-                            tagText
+                            priorityBadge(presentation.priority)
+                            tagText(presentation.tags)
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
@@ -80,7 +85,7 @@ struct OrgPreviewHeading: View {
     }
 
     @ViewBuilder
-    private var tagText: some View {
+    private func tagText(_ tags: [String]) -> some View {
         if !tags.isEmpty {
             OrgPreviewSearchText(tags.map { "#\($0)" }.joined(separator: "  "))
                 .font(.subheadline)
@@ -91,7 +96,7 @@ struct OrgPreviewHeading: View {
     }
 
     @ViewBuilder
-    private var priorityBadge: some View {
+    private func priorityBadge(_ priority: String?) -> some View {
         if let priority {
             OrgPreviewSearchText(priority)
                 .font(.caption.weight(.medium))
@@ -104,7 +109,7 @@ struct OrgPreviewHeading: View {
     }
 
     @ViewBuilder
-    private var disclosureControl: some View {
+    private func disclosureControl(title: String) -> some View {
         if canCollapse {
             Button(action: onToggleDisclosure) {
                 Image(systemName: "chevron.right")
@@ -131,7 +136,7 @@ struct OrgPreviewHeading: View {
         }
     }
 
-    private func todoControl(_ todoNode: ParsedOrgNode) -> some View {
+    private func todoControl(_ todoNode: ParsedOrgNode, title: String) -> some View {
         let keyword = (todoOverride ?? todoNode.text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let state = workflow.state(keyword)
@@ -173,48 +178,6 @@ struct OrgPreviewHeading: View {
         .accessibilityIdentifier("org.preview.todo.\(todoNode.startByte)")
     }
 
-    private var titleContainsImage: Bool {
-        titleFragments.contains { if case .image = $0 { return true }; return false }
-    }
-
-    private var title: String {
-        node.child(ofType: "heading_title").map {
-            String(OrgPreviewMarkup.attributed($0, trimSpaces: true).characters)
-        } ?? String(localized: "Untitled")
-    }
-
-    private var titleFragments: [OrgPreviewInlineFragment] {
-        var fragments = node.child(ofType: "heading_title").map {
-            OrgPreviewMarkup.fragments($0, trimSpaces: true)
-        } ?? [.text(AttributedString(String(localized: "Untitled")))]
-        if let keyword = todoOverride ?? node.todoNode?.text,
-           let state = workflow.state(keyword.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            fragments = fragments.map { fragment in
-                guard case .text(var value) = fragment else { return fragment }
-                value.foregroundColor = OrgendaTheme.workflowColor(state)
-                return .text(value)
-            }
-        }
-        return fragments
-    }
-
-    private var tags: [String] {
-        guard let source = node.child(ofType: "tag_list")?.text else { return [] }
-        return source
-            .split(separator: ":")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private var priority: String? {
-        guard let value = node.child(ofType: "priority")?.text
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty else {
-            return nil
-        }
-        return value.trimmingCharacters(in: CharacterSet(charactersIn: "[#]"))
-    }
-
     private var headingFont: Font {
         switch level {
         case 1: .title3.bold()
@@ -231,6 +194,55 @@ struct OrgPreviewHeading: View {
         }
     }
 
+    private struct HeadingPresentation {
+        let titleFragments: [OrgPreviewInlineFragment]
+        let plainTitle: String
+        let titleContainsImage: Bool
+        let tags: [String]
+        let priority: String?
+
+        init(node: ParsedOrgNode, todoOverride: String?, workflow: WorkspaceConfiguration.Workflow) {
+            var fragments = node.child(ofType: "heading_title").map {
+                OrgPreviewMarkup.fragments($0, trimSpaces: true)
+            } ?? [.text(AttributedString(String(localized: "Untitled")))]
+
+            var containsImage = false
+            var plain = ""
+            for fragment in fragments {
+                switch fragment {
+                case .text(let value):
+                    plain.append(contentsOf: value.characters)
+                case .image(let reference):
+                    containsImage = true
+                    plain.append(reference.label)
+                case .math(let expression):
+                    plain.append(expression.original)
+                }
+            }
+            if plain.isEmpty { plain = String(localized: "Untitled") }
+
+            if let keyword = todoOverride ?? node.todoNode?.text,
+               let state = workflow.state(keyword.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                let color = OrgendaTheme.workflowColor(state)
+                fragments = fragments.map { fragment in
+                    guard case .text(var value) = fragment else { return fragment }
+                    value.foregroundColor = color
+                    return .text(value)
+                }
+            }
+
+            self.titleFragments = fragments
+            self.plainTitle = plain
+            self.titleContainsImage = containsImage
+            self.tags = node.parsedTags
+            if let rawPriority = node.child(ofType: "priority")?.text
+                .trimmingCharacters(in: .whitespacesAndNewlines), !rawPriority.isEmpty {
+                self.priority = rawPriority.trimmingCharacters(in: OrgPreviewHeading.priorityTrimSet)
+            } else {
+                self.priority = nil
+            }
+        }
+    }
 }
 
 private extension VerticalAlignment {
@@ -252,9 +264,10 @@ struct OrgPreviewListItem: View {
     let onToggleCheckbox: (ParsedOrgNode) -> Void
 
     var body: some View {
+        let fragments = contentFragments
         HStack(alignment: .firstTextBaseline, spacing: OrgendaSpacing.rowInset) {
             if let checkboxNode = node.checkboxNode {
-                checkboxControl(checkboxNode)
+                checkboxControl(checkboxNode, contentLabel: plainLabel(from: fragments))
             } else {
                 Text(OrgPreviewMarkup.listMarker(node))
                     .font(.subheadline.weight(.semibold))
@@ -263,7 +276,7 @@ struct OrgPreviewListItem: View {
                     .accessibilityHidden(true)
             }
 
-            OrgPreviewRichText(fragments: contentFragments, textStyle: .subheadline)
+            OrgPreviewRichText(fragments: fragments, textStyle: .subheadline)
                 .font(.subheadline)
                 .foregroundStyle(isComplete ? .secondary : .primary)
                 .strikethrough(isComplete, color: .secondary)
@@ -275,7 +288,7 @@ struct OrgPreviewListItem: View {
         .accessibilityIdentifier("org.preview.list-item.\(node.startByte)")
     }
 
-    private func checkboxControl(_ checkboxNode: ParsedOrgNode) -> some View {
+    private func checkboxControl(_ checkboxNode: ParsedOrgNode, contentLabel: String) -> some View {
         Button { onToggleCheckbox(checkboxNode) } label: {
             let image = Image(systemName: isComplete ? "checkmark.square.fill" : "square")
                 .font(.system(size: 17, weight: .semibold))
@@ -291,7 +304,7 @@ struct OrgPreviewListItem: View {
         }
         .buttonStyle(.plain)
         .disabled(isCheckboxUpdating)
-        .accessibilityLabel(isComplete ? "Mark \(content) incomplete" : "Mark \(content) complete")
+        .accessibilityLabel(isComplete ? "Mark \(contentLabel) incomplete" : "Mark \(contentLabel) complete")
         .accessibilityValue(
             isCheckboxUpdating
                 ? (isComplete ? "Checked, Updating" : "Unchecked, Updating")
@@ -300,8 +313,20 @@ struct OrgPreviewListItem: View {
         .accessibilityIdentifier("org.preview.checkbox.\(checkboxNode.startByte)")
     }
 
-    private var content: String {
-        String(OrgPreviewMarkup.listContent(node).characters)
+    private func plainLabel(from fragments: [OrgPreviewInlineFragment]) -> String {
+        var result = ""
+        if let tag = node.children.first(where: { $0.type == "description_tag" }) {
+            result.append(contentsOf: OrgPreviewMarkup.attributed(tag).characters)
+            result.append("  ")
+        }
+        for fragment in fragments {
+            switch fragment {
+            case .text(let value): result.append(contentsOf: value.characters)
+            case .image(let reference): result.append(reference.label)
+            case .math(let expression): result.append(expression.original)
+            }
+        }
+        return result
     }
 
     private var contentFragments: [OrgPreviewInlineFragment] {

@@ -18,15 +18,32 @@ struct OrgendaCalendarDayGrid: View {
     let onScheduleTask: ((OrgTaskTransfer, Date) -> Void)?
 
     private let calendar = Calendar.autoupdatingCurrent
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: OrgendaSpacing.compactInset), count: 7)
+    private static let columns = Array(repeating: GridItem(.flexible(), spacing: OrgendaSpacing.compactInset), count: 7)
 
     var body: some View {
+        let monthParts = calendar.dateComponents([.era, .year, .month], from: month)
+        let selectedParts = calendar.dateComponents([.era, .year, .month, .day], from: selectedDate)
+        let todayParts = calendar.dateComponents([.era, .year, .month, .day], from: .now)
+        let context = DayGridContext(
+            monthEra: monthParts.era,
+            monthYear: monthParts.year,
+            monthNumber: monthParts.month,
+            selectedEra: selectedParts.era,
+            selectedYear: selectedParts.year,
+            selectedMonth: selectedParts.month,
+            selectedDay: selectedParts.day,
+            todayEra: todayParts.era,
+            todayYear: todayParts.year,
+            todayMonth: todayParts.month,
+            todayDay: todayParts.day
+        )
+
         if dynamicTypeSize.isAccessibilitySize {
-            dateStrip
+            dateStrip(context: context)
         } else {
-            LazyVGrid(columns: columns, spacing: isWeekLayout ? OrgendaSpacing.inlineGap : OrgendaCalendarLayout.monthRowSpacing) {
+            LazyVGrid(columns: Self.columns, spacing: isWeekLayout ? OrgendaSpacing.inlineGap : OrgendaCalendarLayout.monthRowSpacing) {
                 ForEach(dates, id: \.self) { date in
-                    dayCell(date)
+                    dayCell(date, context: context)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: isWeekLayout ? nil : .infinity, alignment: .top)
@@ -36,14 +53,15 @@ struct OrgendaCalendarDayGrid: View {
 
     // At accessibility sizes, scrolling gives dates enough room to use the
     // requested font size. Vertical paging still changes the week or month.
-    private var dateStrip: some View {
+    private func dateStrip(context: DayGridContext) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 HStack(spacing: OrgendaSpacing.rowInset) {
                     ForEach(dates, id: \.self) { date in
-                        dayCell(date)
+                        let key = date.orgendaDayKey(in: calendar)
+                        dayCell(date, dayKey: key, context: context)
                             .frame(width: accessibleDayDiameter + OrgendaSpacing.contentInset)
-                            .id(date.orgendaDayKey)
+                            .id(key)
                     }
                 }
                 .padding(.vertical, OrgendaSpacing.compactInset)
@@ -52,24 +70,42 @@ struct OrgendaCalendarDayGrid: View {
             .accessibilityHidden(!exposesAccessibility)
             .accessibilityIdentifier(exposesAccessibility
                 ? "orgenda.calendar.dates"
-                : "orgenda.calendar.dates.offscreen.\(month.orgendaDayKey)")
+                : "orgenda.calendar.dates.offscreen.\(month.orgendaDayKey(in: calendar))")
             .onChange(of: selectedDate, initial: true) { _, date in
-                proxy.scrollTo(date.orgendaDayKey, anchor: .center)
+                proxy.scrollTo(date.orgendaDayKey(in: calendar), anchor: .center)
             }
         }
         .frame(height: accessibleDateStripHeight)
         .accessibilityHidden(!exposesAccessibility)
     }
 
-    private func dayCell(_ date: Date) -> some View {
-        let inVisibleMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
+    @ViewBuilder
+    private func dayCell(_ date: Date, dayKey: String? = nil, context: DayGridContext) -> some View {
+        let parts = calendar.dateComponents([.era, .year, .month, .day, .weekday], from: date)
+        let inVisibleMonth = parts.era == context.monthEra
+            && parts.year == context.monthYear
+            && parts.month == context.monthNumber
         let inSelectionScope = allowsAdjacentMonthSelection || inVisibleMonth
-        let selected = inSelectionScope && calendar.isDate(date, inSameDayAs: selectedDate)
-        let today = inSelectionScope && calendar.isDateInToday(date)
-        let isMarked = markedDates.contains(date.orgendaDayKey)
+        let selected = inSelectionScope
+            && parts.era == context.selectedEra
+            && parts.year == context.selectedYear
+            && parts.month == context.selectedMonth
+            && parts.day == context.selectedDay
+        let isTodayDate = parts.era == context.todayEra
+            && parts.year == context.todayYear
+            && parts.month == context.todayMonth
+            && parts.day == context.todayDay
+        let today = inSelectionScope && isTodayDate
+        let key = dayKey ?? date.orgendaDayKey(in: calendar)
+        let isMarked = markedDates.contains(key)
+        let weekday = parts.weekday ?? 0
+        let isWeekend = weekday == 1 || weekday == 7
+        let isTargeted = dropDate == date
 
-        return OrgendaDateButton(
+        let button = OrgendaDateButton(
             date: date,
+            dayNumber: parts.day ?? 1,
+            isWeekend: isWeekend,
             isSelected: selected,
             isToday: today,
             isDimmed: !inVisibleMonth,
@@ -80,33 +116,53 @@ struct OrgendaCalendarDayGrid: View {
         ) {
             onSelectDay(date)
         }
-        .accessibilityValue(dayAccessibilityValue(for: date, isMarked: isMarked))
+        .equatable()
+        .accessibilityValue(dayAccessibilityValue(isToday: isTodayDate, isMarked: isMarked))
         .accessibilityHidden(!exposesAccessibility)
-        .accessibilityIdentifier("orgenda.calendar.day.\(date.orgendaDayKey)")
+        .accessibilityIdentifier("orgenda.calendar.day.\(key)")
         .overlay {
-            if dropDate == date {
+            if isTargeted {
                 OrgendaCorners.standard.stroke(OrgendaTheme.accent, lineWidth: 3)
                     .background(OrgendaTheme.tintedBackground(OrgendaTheme.accent), in: OrgendaCorners.standard)
                     .allowsHitTesting(false)
             }
         }
-        .dropDestination(for: OrgTaskTransfer.self) { tasks, _ in
-            dropDate = nil
-            guard let onScheduleTask, exposesAccessibility, tasks.count == 1 else { return false }
-            onScheduleTask(tasks[0], date)
-            return true
-        } isTargeted: { targeted in
-            guard onScheduleTask != nil, exposesAccessibility else { return }
-            if targeted { dropDate = date }
-            else if dropDate == date { dropDate = nil }
+
+        if let onScheduleTask, exposesAccessibility {
+            button.dropDestination(for: OrgTaskTransfer.self) { tasks, _ in
+                dropDate = nil
+                guard tasks.count == 1 else { return false }
+                onScheduleTask(tasks[0], date)
+                return true
+            } isTargeted: { targeted in
+                if targeted { dropDate = date }
+                else if dropDate == date { dropDate = nil }
+            }
+        } else {
+            button
         }
     }
 
-    private func dayAccessibilityValue(for date: Date, isMarked: Bool) -> String {
-        var values: [String] = []
-        if calendar.isDateInToday(date) { values.append(String(localized: "Today")) }
-        if isMarked { values.append(String(localized: "Has scheduled items")) }
-        return values.joined(separator: ", ")
+    private func dayAccessibilityValue(isToday: Bool, isMarked: Bool) -> String {
+        switch (isToday, isMarked) {
+        case (true, true): return String(localized: "Today") + ", " + String(localized: "Has scheduled items")
+        case (true, false): return String(localized: "Today")
+        case (false, true): return String(localized: "Has scheduled items")
+        case (false, false): return ""
+        }
     }
 
+    private struct DayGridContext {
+        let monthEra: Int?
+        let monthYear: Int?
+        let monthNumber: Int?
+        let selectedEra: Int?
+        let selectedYear: Int?
+        let selectedMonth: Int?
+        let selectedDay: Int?
+        let todayEra: Int?
+        let todayYear: Int?
+        let todayMonth: Int?
+        let todayDay: Int?
+    }
 }

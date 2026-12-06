@@ -9,14 +9,21 @@ extension WorkspaceStore {
     }
 
     func items(on date: Date) -> [OrgItem] {
-        // Results are day-granular, so one computation per day is enough; the
-        // cache is cleared whenever `items` is rebuilt.
-        let key = date.orgendaDayKey
-        if let cached = itemsByDayCache[key] { return cached }
-        let result = datedItems.compactMap { item in
-            let dates = [item.scheduled, item.deadline, item.eventDate].compactMap { $0 }
-            if dates.contains(where: { Calendar.autoupdatingCurrent.isDate($0, inSameDayAs: date) }) { return item }
-            if let base = item.agendaDate, let repeater = item.recurrence.flatMap(OrgRepeater.init),
+        items(on: date, dayKey: date.orgendaDayKey)
+    }
+
+    func items(on date: Date, dayKey: String) -> [OrgItem] {
+        // Read `datedItems` so SwiftUI registers observation on item changes.
+        let candidates = datedItems
+        if let cached = itemsByDayCache[dayKey] { return cached }
+        let calendar = Calendar.autoupdatingCurrent
+        let targetStart = calendar.startOfDay(for: date)
+        let result: [OrgItem] = candidates.compactMap { item in
+            if let scheduled = item.scheduled, calendar.isDate(scheduled, inSameDayAs: date) { return item }
+            if let deadline = item.deadline, calendar.isDate(deadline, inSameDayAs: date) { return item }
+            if let event = item.eventDate, calendar.isDate(event, inSameDayAs: date) { return item }
+            if let base = item.agendaDate,
+               let repeater = parsedRepeatersByItemID[item.id] ?? item.recurrence.flatMap(OrgRepeater.init),
                let occurrence = repeater.occurrences(on: date, from: base).first {
                 var projected = item
                 projected.updateAgendaDate(to: occurrence)
@@ -24,17 +31,27 @@ extension WorkspaceStore {
             }
             if let event = item.eventDate, item.durationMinutes >= 24 * 60 {
                 let end = event.addingTimeInterval(Double(item.durationMinutes) * 60)
-                if date.startOfDay >= event.startOfDay && date.startOfDay <= end.startOfDay { return item }
+                if targetStart >= calendar.startOfDay(for: event) && targetStart <= calendar.startOfDay(for: end) {
+                    return item
+                }
             }
             return nil
         }
-        itemsByDayCache[key] = result
+        itemsByDayCache[dayKey] = result
         return result
     }
 
     func journal(on date: Date) -> [JournalEntry] {
-        journalEntries
-            .filter { Calendar.autoupdatingCurrent.isDate($0.date, inSameDayAs: date) }
+        journal(on: date, dayKey: date.orgendaDayKey)
+    }
+
+    func journal(on date: Date, dayKey: String) -> [JournalEntry] {
+        // Read `journalEntries` so SwiftUI registers observation on journal changes.
+        let entries = journalEntries
+        if let cached = journalByDayCache[dayKey] { return cached }
+        let calendar = Calendar.autoupdatingCurrent
+        let result = entries
+            .filter { calendar.isDate($0.date, inSameDayAs: date) }
             .sorted {
                 if $0.date != $1.date { return $0.date > $1.date }
                 if $0.source.file != $1.source.file { return $0.source.file < $1.source.file }
@@ -42,6 +59,8 @@ extension WorkspaceStore {
                 // a deterministic newest-appended-first order after reindexing.
                 return $0.source.startByte > $1.source.startByte
             }
+        journalByDayCache[dayKey] = result
+        return result
     }
     func search(_ query: String, scope: SearchScope) async -> [SearchMatch] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)

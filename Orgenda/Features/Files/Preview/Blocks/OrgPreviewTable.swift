@@ -4,16 +4,31 @@ struct OrgPreviewTable: View {
     let node: ParsedOrgNode
 
     var body: some View {
-        ScrollView(.horizontal) {
+        let hasHeader = node.children.dropFirst().first?.type == "table_separator"
+        // Precompute cell arrays and max column count once in O(R × C) instead of O(R² × C).
+        var parsedRows: [(id: String, isSeparator: Bool, cells: [ParsedOrgNode?])] = []
+        parsedRows.reserveCapacity(node.children.count)
+        var maxColumns = 1
+        for child in node.children {
+            if child.type == "table_separator" {
+                parsedRows.append((child.id, true, []))
+            } else {
+                let rowCells = Self.cells(in: child)
+                if rowCells.count > maxColumns { maxColumns = rowCells.count }
+                parsedRows.append((child.id, false, rowCells))
+            }
+        }
+        let columnCount = maxColumns
+
+        return ScrollView(.horizontal) {
             Grid(alignment: .leading, horizontalSpacing: OrgendaSpacing.pageMargin, verticalSpacing: 0) {
-                ForEach(Array(node.children.enumerated()), id: \.element.id) { index, row in
-                    if row.type == "table_separator" {
+                ForEach(Array(parsedRows.enumerated()), id: \.element.id) { index, row in
+                    if row.isSeparator {
                         Divider().gridCellColumns(columnCount).gridCellUnsizedAxes(.horizontal)
                     } else {
-                        let cells = cells(in: row)
                         GridRow {
                             ForEach(0..<columnCount, id: \.self) { column in
-                                let cell = column < cells.count ? cells[column] : nil
+                                let cell = column < row.cells.count ? row.cells[column] : nil
                                 OrgPreviewRichText(
                                     fragments: cell.map {
                                         OrgPreviewMarkup.fragments($0, trimSpaces: true)
@@ -36,10 +51,7 @@ struct OrgPreviewTable: View {
         .accessibilityIdentifier("org.preview.table.\(node.startByte)")
     }
 
-    private var hasHeader: Bool { node.children.dropFirst().first?.type == "table_separator" }
-    private var columnCount: Int { max(1, node.children.map { cells(in: $0).count }.max() ?? 1) }
-
-    private func cells(in row: ParsedOrgNode) -> [ParsedOrgNode?] {
+    private static func cells(in row: ParsedOrgNode) -> [ParsedOrgNode?] {
         var result: [ParsedOrgNode?] = []
         var current: ParsedOrgNode?
         var hasPipe = false

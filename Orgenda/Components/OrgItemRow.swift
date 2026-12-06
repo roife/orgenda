@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct OrgItemRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -181,15 +180,33 @@ struct OrgItemRow: View {
     }
 
     private var habitHistory: some View {
-        HStack(spacing: OrgendaSpacing.textGap) {
+        let mask = recentHabitCompletionMask
+        return HStack(spacing: OrgendaSpacing.textGap) {
             ForEach(0..<7, id: \.self) { offset in
-                let date = Date.now.adding(days: -offset)
                 OrgendaCorners.indicator
-                    .fill(item.habitHistory.contains(where: { Calendar.autoupdatingCurrent.isDate($0, inSameDayAs: date) }) ? OrgendaTheme.habit : OrgendaTheme.habitPlaceholder)
+                    .fill((mask & (1 << offset)) != 0 ? OrgendaTheme.habit : OrgendaTheme.habitPlaceholder)
                     .frame(width: 5, height: 10)
             }
         }
         .accessibilityLabel("Habit history for the past seven days")
+    }
+
+    /// Single O(H) pass over `habitHistory` setting bits 0..6 for the past 7 days.
+    private var recentHabitCompletionMask: UInt8 {
+        guard !item.habitHistory.isEmpty else { return 0 }
+        let calendar = Calendar.autoupdatingCurrent
+        let todayStart = calendar.startOfDay(for: .now)
+        guard let cutoff = calendar.date(byAdding: .day, value: -6, to: todayStart) else { return 0 }
+        var mask: UInt8 = 0
+        for entry in item.habitHistory where entry >= cutoff {
+            let entryDay = calendar.startOfDay(for: entry)
+            if let offset = calendar.dateComponents([.day], from: entryDay, to: todayStart).day,
+               (0..<7).contains(offset) {
+                mask |= UInt8(1 << offset)
+                if mask == 0x7F { break }
+            }
+        }
+        return mask
     }
 
     private var statusIcon: some View {

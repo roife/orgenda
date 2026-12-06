@@ -6,7 +6,7 @@ extension LocalStore {
         try StorageError.validate(path: destination)
         guard Self.isVisible(path), Self.isVisible(destination), path != destination,
               !WorkspaceFileTransfer.contains(destination, in: path) else { throw StorageError.unsafePath(destination) }
-        let documents = try load().filter { WorkspaceFileTransfer.contains($0.path, in: path) }
+        let documents = try documents(under: path)
         guard WorkspaceFileTransfer.matches(expected, documents), !documents.isEmpty else { throw StorageError.conflict(path) }
         guard view[destination] == nil else { throw WorkspaceFileActionError.nameExists }
         try enqueueOperation(WorkspaceOperation(kind: .move, sourcePath: path, destinationPath: destination,
@@ -16,7 +16,7 @@ extension LocalStore {
     func trash(document: WorkspaceDocument, expected: [WorkspaceDocument]) async throws -> WorkspaceTrashEntry {
         try StorageError.validate(path: document.path)
         guard Self.isVisible(document.path), WorkspaceFileTransfer.matches(expected,
-            try load().filter { WorkspaceFileTransfer.contains($0.path, in: document.path) }) else { throw StorageError.conflict(document.path) }
+            try documents(under: document.path)) else { throw StorageError.conflict(document.path) }
         let entry = WorkspaceTrashEntry(id: UUID(), originalPath: document.path, title: document.title,
             kind: document.kind, deletedAt: .now)
         try enqueueOperation(WorkspaceOperation(kind: .trash, sourcePath: document.path,
@@ -39,6 +39,14 @@ extension LocalStore {
         try enqueueOperation(WorkspaceOperation(kind: .restore, sourcePath: entry.storagePath,
             destinationPath: entry.originalPath, source: operationSource(at: entry.storagePath), expected: expected,
             trashEntry: entry))
+    }
+
+    private func documents(under root: String) throws -> [WorkspaceDocument] {
+        guard state.initialized else { throw StorageError.rootUnavailable }
+        return try view.keys
+            .filter { WorkspaceFileTransfer.contains($0, in: root) }
+            .sorted()
+            .compactMap { try document(at: $0) }
     }
 
     private func operationSource(at path: String) -> RemoteFile? {
@@ -103,7 +111,7 @@ extension LocalStore {
             }
             var next = state
             next.trash = projectedTrashEntries(entries)
-            try commit(next)
+            try commit(next, changedPaths: [])
             return next.trash
         } catch {
             if Self.isUnavailable(error) { return state.trash }

@@ -122,14 +122,15 @@ struct OrgPreviewImageReference: Hashable, Sendable {
         return try decode(components.percentEncodedPath)
     }
 
+    private static let uriAllowedCharacters = CharacterSet(charactersIn:
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
+
     private static func urlComponents(preservingEscapesIn value: String) -> URLComponents? {
         // Foundation may escape existing '%' a second time when it encounters
         // an unescaped Unicode character or space in the same URL. Escape only
         // characters outside the URI grammar first; '%' has already been
         // validated by the caller, so existing escapes remain byte-for-byte.
-        let allowed = CharacterSet(charactersIn:
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
-        guard let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        guard let encoded = value.addingPercentEncoding(withAllowedCharacters: uriAllowedCharacters) else { return nil }
         return URLComponents(string: encoded)
     }
 

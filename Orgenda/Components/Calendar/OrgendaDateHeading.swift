@@ -1,9 +1,80 @@
 import SwiftUI
 
-struct OrgendaDateHeading: View, Animatable {
+/// Preformatted heading labels so animating `yearExpansion` at 120Hz performs
+/// zero ICU date formatting per frame.
+struct OrgendaDateHeading: View {
     let date: Date
     var displayedMonth: Date? = nil
     var yearExpansion: CGFloat = 0
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let calendar = Calendar.autoupdatingCurrent
+        let month = displayedMonth ?? date
+        let dateParts = calendar.dateComponents([.year, .day, .weekday], from: date)
+        let monthParts = calendar.dateComponents([.year, .month], from: month)
+        let dayNumber = dateParts.day ?? 1
+        let monthYear = monthParts.year ?? 0
+        let monthNumber = monthParts.month ?? 1
+        let yearText = String(monthYear)
+        let weekdayIndex = (dateParts.weekday ?? 1) - 1
+        let weekdaySymbols = calendar.shortWeekdaySymbols
+        let weekdayText = (weekdaySymbols.indices.contains(weekdayIndex)
+            ? weekdaySymbols[weekdayIndex]
+            : date.formatted(.dateTime.weekday(.abbreviated))).uppercased()
+        let shortMonths = calendar.shortMonthSymbols
+        let monthText = (shortMonths.indices.contains(monthNumber - 1)
+            ? shortMonths[monthNumber - 1]
+            : month.formatted(.dateTime.month(.abbreviated))) + " "
+
+        let accessibleParts: (prefix: String, suffix: String) = dynamicTypeSize.isAccessibilitySize
+            ? Self.accessibleDateParts(for: date, year: dateParts.year ?? monthYear)
+            : ("", "")
+
+        let formatted = FormattedHeading(
+            dayNumber: dayNumber,
+            dayText: String(dayNumber),
+            weekdayText: weekdayText,
+            monthText: monthText,
+            monthOrdinal: monthYear * 12 + monthNumber,
+            yearNumber: monthYear,
+            yearText: yearText,
+            accessiblePrefix: accessibleParts.prefix,
+            accessibleSuffix: accessibleParts.suffix,
+            date: date,
+            month: month
+        )
+        OrgendaAnimatedDateHeading(formatted: formatted, yearExpansion: yearExpansion)
+    }
+
+    private static func accessibleDateParts(for date: Date, year: Int) -> (prefix: String, suffix: String) {
+        let label = date.formatted(.dateTime.month(.abbreviated).day().year())
+        let selectedYear = String(year)
+        guard let range = label.range(of: selectedYear, options: .backwards) else {
+            return (date.formatted(.dateTime.month(.abbreviated).day()) + " ", "")
+        }
+        return (String(label[..<range.lowerBound]), String(label[range.upperBound...]))
+    }
+}
+
+private struct FormattedHeading: Equatable {
+    let dayNumber: Int
+    let dayText: String
+    let weekdayText: String
+    let monthText: String
+    let monthOrdinal: Int
+    let yearNumber: Int
+    let yearText: String
+    let accessiblePrefix: String
+    let accessibleSuffix: String
+    let date: Date
+    let month: Date
+}
+
+private struct OrgendaAnimatedDateHeading: View, Animatable {
+    let formatted: FormattedHeading
+    var yearExpansion: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -17,15 +88,10 @@ struct OrgendaDateHeading: View, Animatable {
         set { yearExpansion = newValue }
     }
 
-    private let calendar = Calendar.autoupdatingCurrent
-    private var month: Date { displayedMonth ?? date }
     private var progress: CGFloat { min(max(yearExpansion, 0), 1) }
     private var detailOpacity: CGFloat {
         let fade = min(progress / 0.45, 1)
         return 1 - fade * fade * (3 - 2 * fade)
-    }
-    private var year: String {
-        calendar.component(.year, from: month).formatted(.number.grouping(.never))
     }
     private var sourceYearSize: CGFloat {
         dynamicTypeSize.isAccessibilitySize ? accessibleYearSize : monthYearSize
@@ -35,11 +101,11 @@ struct OrgendaDateHeading: View, Animatable {
         Group {
             if dynamicTypeSize.isAccessibilitySize {
                 HStack(alignment: .lastTextBaseline, spacing: 0) {
-                    Text(accessibleDateParts.prefix)
+                    Text(formatted.accessiblePrefix)
                         .opacity(detailOpacity)
                         .offset(y: sourceYearSize * progress)
                     yearPlaceholder
-                    Text(accessibleDateParts.suffix)
+                    Text(formatted.accessibleSuffix)
                         .opacity(detailOpacity)
                         .offset(y: sourceYearSize * progress)
                 }
@@ -47,18 +113,18 @@ struct OrgendaDateHeading: View, Animatable {
                 .foregroundStyle(OrgendaTheme.ink)
             } else {
                 HStack(alignment: .lastTextBaseline, spacing: OrgendaSpacing.contentInset) {
-                    Text(String(calendar.component(.day, from: date)))
+                    Text(formatted.dayText)
                         .font(.system(size: dayNumberSize, weight: .bold, design: .rounded))
                         .foregroundStyle(OrgendaTheme.ink)
                         .fixedSize()
                         .contentTransition(reduceMotion ? .opacity : .numericText(
-                            value: Double(calendar.component(.day, from: date))
+                            value: Double(formatted.dayNumber)
                         ))
                         .opacity(detailOpacity)
                         .offset(x: -12 * progress)
 
                     VStack(alignment: .leading, spacing: OrgendaSpacing.compactInset) {
-                        Text(date.formatted(.dateTime.weekday(.abbreviated)).uppercased())
+                        Text(formatted.weekdayText)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .opacity(detailOpacity)
@@ -78,13 +144,13 @@ struct OrgendaDateHeading: View, Animatable {
                     let targetSize = dynamicTypeSize.isAccessibilitySize ? accessibleYearSize : expandedYearSize
                     // A single visible year travels from its real inline bounds
                     // to the expanded heading, including during spring settling.
-                    Text(year)
+                    Text(formatted.yearText)
                         .font(.system(size: sourceYearSize,
                                       weight: .semibold, design: .rounded))
                         .foregroundStyle(OrgendaTheme.ink)
                         .fixedSize()
                         .contentTransition(reduceMotion ? .opacity : .numericText(
-                            value: Double(calendar.component(.year, from: month))
+                            value: Double(formatted.yearNumber)
                         ))
                         .scaleEffect(1 + (targetSize / sourceYearSize - 1) * progress, anchor: .leading)
                         .frame(width: proxy.size.width, alignment: .leading)
@@ -99,18 +165,16 @@ struct OrgendaDateHeading: View, Animatable {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(progress < 0.5
-            ? date.formatted(date: .complete, time: .omitted)
-            : month.formatted(.dateTime.year()))
+            ? Text(formatted.date, format: .dateTime.weekday(.wide).month(.wide).day().year())
+            : Text(formatted.yearText))
     }
 
     private var monthLabel: some View {
-        let ordinal = calendar.component(.year, from: month) * 12
-            + calendar.component(.month, from: month)
-        return HStack(alignment: .lastTextBaseline, spacing: 0) {
-            Text(month.formatted(.dateTime.month(.abbreviated)) + " ")
+        HStack(alignment: .lastTextBaseline, spacing: 0) {
+            Text(formatted.monthText)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(OrgendaTheme.ink)
-                .contentTransition(reduceMotion ? .opacity : .numericText(value: Double(ordinal)))
+                .contentTransition(reduceMotion ? .opacity : .numericText(value: Double(formatted.monthOrdinal)))
                 .opacity(detailOpacity)
                 .offset(y: sourceYearSize * progress)
             yearPlaceholder
@@ -118,20 +182,11 @@ struct OrgendaDateHeading: View, Animatable {
     }
 
     private var yearPlaceholder: some View {
-        Text(year)
+        Text(formatted.yearText)
             .font(.system(size: sourceYearSize, weight: .semibold, design: .rounded))
             .fixedSize()
             .hidden()
             .anchorPreference(key: CalendarYearAnchor.self, value: .bounds) { $0 }
-    }
-
-    private var accessibleDateParts: (prefix: String, suffix: String) {
-        let label = date.formatted(.dateTime.month(.abbreviated).day().year())
-        let selectedYear = calendar.component(.year, from: date).formatted(.number.grouping(.never))
-        guard let range = label.range(of: selectedYear, options: .backwards) else {
-            return (date.formatted(.dateTime.month(.abbreviated).day()) + " ", "")
-        }
-        return (String(label[..<range.lowerBound]), String(label[range.upperBound...]))
     }
 }
 

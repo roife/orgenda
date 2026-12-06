@@ -106,37 +106,14 @@ struct AgendaView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let change = gestureUndo {
-                    let layout = dynamicTypeSize.isAccessibilitySize
-                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: OrgendaSpacing.compactInset))
-                        : AnyLayout(HStackLayout(spacing: OrgendaSpacing.contentInset))
-                    layout {
-                        Text(change.label)
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: OrgendaSpacing.rowInset) {
-                            Button("Undo", systemImage: "arrow.uturn.backward") {
-                                if !store.undoGesture(change) { showsCompletionError = true }
-                                gestureUndo = nil
-                            }
-                            .labelStyle(.titleAndIcon)
-                            .font(.subheadline.bold())
-                            .foregroundStyle(OrgendaTheme.accentText)
-                            .frame(minHeight: 44)
-                            .accessibilityIdentifier("agenda.gesture.undo")
-                            Button("Dismiss", systemImage: "xmark") { gestureUndo = nil }
-                                .labelStyle(.iconOnly).frame(width: 44, height: 44)
-                        }
-                        .fixedSize()
-                        .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, alignment: .trailing)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, OrgendaSpacing.pageMargin).padding(.trailing, OrgendaSpacing.compactInset)
-                    .padding(.vertical, OrgendaSpacing.compactInset)
-                    .glassEffect(.regular, in: OrgendaCorners.glass)
-                    .padding(.horizontal, OrgendaSpacing.pageMargin)
-                    .padding(.bottom, OrgendaSpacing.rowInset)
-                    .frame(maxWidth: 760)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                    AgendaGestureUndoBanner(
+                        label: change.label,
+                        onUndo: {
+                            if !store.undoGesture(change) { showsCompletionError = true }
+                            gestureUndo = nil
+                        },
+                        onDismiss: { gestureUndo = nil }
+                    )
                 }
             }
             .sensoryFeedback(.selection, trigger: perspective)
@@ -197,9 +174,9 @@ struct AgendaView: View {
                 row: { configuredItem($0, in: option) }
             )
         case .overdue:
-            AgendaOverdueList(items: store.overdueItems) { configuredItem($0, in: option) }
+            AgendaOverdueList(groupedItems: store.groupedOverdueItems()) { configuredItem($0, in: option) }
         case .todos:
-            AgendaTodoList(items: store.openTodos) { configuredItem($0, in: option) }
+            AgendaTodoList(groupedItems: store.groupedOpenTodos()) { configuredItem($0, in: option) }
         default:
             AgendaPerspectiveContent(
                 option: option, groups: store.agendaGroups(for: option),
@@ -211,17 +188,20 @@ struct AgendaView: View {
     }
 
     private func configuredItem(_ item: OrgItem, in option: Perspective) -> some View {
-        let canonical = store.item(withID: item.id) ?? item
-        return OrgItemRow(item: item, onToggle: { toggle(item) }, onOpen: {
-            editorItem = canonical
-        }, onReschedule: { reschedulingItem = canonical }, onShowInFile: {
-            onShowInFile(item)
-        }, dragItem: canonical, topPadding: mode == .agenda ? OrgendaSpacing.inlineGap : OrgendaSpacing.contentInset,
-           bottomPadding: mode == .agenda ? OrgendaSpacing.rowInset : OrgendaSpacing.contentInset,
-           tagSpacing: mode == .agenda ? OrgendaSpacing.textGap : OrgendaSpacing.inlineGap,
-           // Perspectives keep their scroll views alive. Remove just the
-           // inactive rows' swipe hosts so returning starts with actions closed.
-           allowsSwipeActions: mode != .calendar && perspective == option)
+        OrgItemRow(
+            item: item,
+            onToggle: { toggle(item) },
+            onOpen: { editorItem = store.item(withID: item.id) ?? item },
+            onReschedule: { reschedulingItem = store.item(withID: item.id) ?? item },
+            onShowInFile: { onShowInFile(item) },
+            dragItem: item.hasWorkflowState && item.kind != .event ? (store.item(withID: item.id) ?? item) : nil,
+            topPadding: mode == .agenda ? OrgendaSpacing.inlineGap : OrgendaSpacing.contentInset,
+            bottomPadding: mode == .agenda ? OrgendaSpacing.rowInset : OrgendaSpacing.contentInset,
+            tagSpacing: mode == .agenda ? OrgendaSpacing.textGap : OrgendaSpacing.inlineGap,
+            // Perspectives keep their scroll views alive. Remove just the
+            // inactive rows' swipe hosts so returning starts with actions closed.
+            allowsSwipeActions: mode != .calendar && perspective == option
+        )
         .listRowInsets(EdgeInsets(top: 0, leading: OrgendaSpacing.pageMargin, bottom: 0, trailing: OrgendaSpacing.pageMargin))
         .listRowSeparator(.hidden)
     }
@@ -264,5 +244,45 @@ struct AgendaView: View {
             OrgendaHaptics.result(false)
             showsCompletionError = true
         }
+    }
+}
+
+private struct AgendaGestureUndoBanner: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let label: String
+    let onUndo: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: OrgendaSpacing.compactInset))
+            : AnyLayout(HStackLayout(spacing: OrgendaSpacing.contentInset))
+        layout {
+            Text(label)
+                .font(.subheadline)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: OrgendaSpacing.rowInset) {
+                Button("Undo", systemImage: "arrow.uturn.backward", action: onUndo)
+                    .labelStyle(.titleAndIcon)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(OrgendaTheme.accentText)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("agenda.gesture.undo")
+                Button("Dismiss", systemImage: "xmark", action: onDismiss)
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
+            }
+            .fixedSize()
+            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, alignment: .trailing)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, OrgendaSpacing.pageMargin)
+        .padding(.trailing, OrgendaSpacing.compactInset)
+        .padding(.vertical, OrgendaSpacing.compactInset)
+        .glassEffect(.regular, in: OrgendaCorners.glass)
+        .padding(.horizontal, OrgendaSpacing.pageMargin)
+        .padding(.bottom, OrgendaSpacing.rowInset)
+        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 }

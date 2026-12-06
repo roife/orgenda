@@ -10,7 +10,7 @@ extension WorkspaceStore {
         let source = transfer.document.path
         let parent = (source as NSString).deletingLastPathComponent
         return transfer.workspaceID == workspaceFileSessionID && folder != parent
-            && (folder.isEmpty || documents.contains { $0.path == folder && $0.kind == .folder })
+            && (folder.isEmpty || documentsByPath[folder]?.kind == .folder)
             && !WorkspaceFileTransfer.contains(folder, in: source)
     }
 
@@ -56,7 +56,7 @@ extension WorkspaceStore {
                 self.fileSaveErrors[target] = self.fileSaveErrors.removeValue(forKey: path)
             }
             self.documents = moved
-            self.applyStorageSnapshot(try await session.snapshot())
+            self.applyStorageSnapshot(try await session.snapshot(since: self.appliedStorageRevision))
             self.scheduleWorkspaceParse()
             let movedIDs = movedPaths.mapValues { self.documentsByPath[$0]?.id ?? $0 }
             self.pinnedDocumentIDs = self.pinnedDocumentIDs.map { movedIDs[$0] ?? $0 }
@@ -76,7 +76,7 @@ extension WorkspaceStore {
             // A draft that arrived during deletion keeps its old baseline.
             // Committing it against the now-missing item records a deletion
             // conflict instead of silently resurrecting the source file.
-            self.applyStorageSnapshot(try await session.snapshot())
+            self.applyStorageSnapshot(try await session.snapshot(since: self.appliedStorageRevision))
             self.scheduleWorkspaceParse()
             self.recentlyDeleted.insert(entry, at: 0)
             self.fileUndo = .delete(entry)
@@ -95,7 +95,7 @@ extension WorkspaceStore {
             // do not offer a second restore or report the payload as deleted.
             self.recentlyDeleted.removeAll { $0.id == entry.id }
             self.fileUndo = nil
-            self.applyStorageSnapshot(try await session.snapshot())
+            self.applyStorageSnapshot(try await session.snapshot(since: self.appliedStorageRevision))
             self.scheduleWorkspaceParse()
         }
     }

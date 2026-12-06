@@ -11,10 +11,15 @@ actor OrgIndexService {
         var accessed: UInt64 = 0
     }
     private var documents: [String: Entry] = [:]
+    private var cachedBytes: Int = 0
     private var access: UInt64 = 0
 
     func remove(paths: Set<String>) {
-        for path in paths { documents.removeValue(forKey: path) }
+        for path in paths {
+            if let removed = documents.removeValue(forKey: path) {
+                cachedBytes -= removed.result?.root.endByte ?? 0
+            }
+        }
     }
 
     func parse(_ documents: [WorkspaceDocument], configuration: WorkspaceConfiguration = .standard) -> [ParsedOrgDocument] {
@@ -24,10 +29,12 @@ actor OrgIndexService {
         for document in documents {
             guard !Task.isCancelled else { break }
             let entry = self.documents[document.path] ?? Entry()
+            let previousBytes = self.documents[document.path]?.result?.root.endByte ?? 0
             if let result = Self.parse(document, using: entry, configuration: configuration) {
                 access &+= 1
                 entry.accessed = access
                 self.documents[document.path] = entry
+                cachedBytes += result.root.endByte - previousBytes
                 parsed.append(result)
                 trimCache(keeping: document.path)
             }
@@ -37,11 +44,10 @@ actor OrgIndexService {
     }
 
     private func trimCache(keeping path: String) {
-        var bytes = documents.values.reduce(0) { $0 + ($1.result?.root.endByte ?? 0) }
-        guard documents.count > 128 || bytes > 32 * 1024 * 1024 else { return }
+        guard documents.count > 128 || cachedBytes > 32 * 1024 * 1024 else { return }
         for (key, entry) in documents.sorted(by: { $0.value.accessed < $1.value.accessed }) where key != path {
-            guard documents.count > 128 || bytes > 32 * 1024 * 1024 else { break }
-            bytes -= entry.result?.root.endByte ?? 0
+            guard documents.count > 128 || cachedBytes > 32 * 1024 * 1024 else { break }
+            cachedBytes -= entry.result?.root.endByte ?? 0
             documents.removeValue(forKey: key)
         }
     }
@@ -71,7 +77,8 @@ actor OrgIndexService {
             headings: headings,
             hasError: tree.hasError,
             journalEntries: JournalFileIndex.entries(in: document, directory: configuration.files.journal,
-                                                     previous: entry.result?.journalEntries ?? [], update: update)
+                                                     previous: entry.result?.journalEntries ?? [], update: update),
+            workflow: workflow
         )
         entry.headings = Dictionary(uniqueKeysWithValues: zip(root.children.filter { $0.type == "heading" }.map(\.id), headings))
         entry.result = result
@@ -89,16 +96,16 @@ actor OrgIndexService {
         for (index, node) in blocks.enumerated() where node.type == "heading" {
             // Normalization preserves the root's children and their order.
             let semantic = root.children[index]
-            let level = semantic.text.prefix { $0 == "*" }.count
+            let level = semantic.headingLevel
             while let ancestor = ancestors.last, ancestor.level >= level {
                 ancestors.removeLast()
             }
-            let following = Array(root.children.dropFirst(index + 1).prefix { $0.type != "heading" })
+            let followingSlice = root.children[(index + 1)...].prefix { $0.type != "heading" }
             let source = SourceLocation(file: path, startByte: Int(node.startByte),
-                                        endByte: following.last?.endByte ?? Int(node.endByte),
+                                        endByte: followingSlice.last?.endByte ?? Int(node.endByte),
                                         startLine: Int(node.startPoint.row) + 1,
                                         ancestorTitles: ancestors.map(\.title))
-            if reused.contains(semantic.id), following.allSatisfy({ reused.contains($0.id) }),
+            if reused.contains(semantic.id), followingSlice.allSatisfy({ reused.contains($0.id) }),
                var cached = previous[semantic.id],
                cached.source.endByte - cached.source.startByte == source.endByte - source.startByte {
                 cached.source = source
@@ -106,6 +113,7 @@ actor OrgIndexService {
                 ancestors.append((level, cached.title))
                 continue
             }
+            let following = Array(followingSlice)
             let planning = following.filter { $0.type == "planning" }.map(\.text).joined(separator: "\n")
             let body = OrgHeadingBody.editableNodes(in: following)
                 .map(\.text)
@@ -133,11 +141,10 @@ actor OrgIndexService {
                 .map { String($0.output) }
             let hasTime = primaryTimestamp.contains(#/\d{2}:\d{2}/#)
             let properties = following.filter { $0.type == "property_drawer" }
-                .flatMap(\.children).filter { $0.type == "property" }
-                .reduce(into: [String: String]()) { result, property in
-                    guard let name = property.child(ofType: "property_name")?.text else { return }
-                    result[name.uppercased()] = property.child(ofType: "property_value")?.text
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                .reduce(into: [String: String]()) { result, drawer in
+                    for (key, value) in drawer.parsedProperties {
+                        result[key] = value
+                    }
                 }
 
             headings.append(

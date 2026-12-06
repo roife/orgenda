@@ -56,7 +56,6 @@ struct OrgendaCalendar: View {
     @GestureState private var isDraggingDensity = false
 
     private let calendar = Calendar.autoupdatingCurrent
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: OrgendaSpacing.compactInset), count: 7)
     private let weekPageOffsets = -1040...1040
     private let monthPageOffsets = -240...240
     private let yearPageOffsets = -200...200
@@ -247,10 +246,11 @@ struct OrgendaCalendar: View {
     }
 
     private var weekdayHeader: some View {
-        LazyVGrid(columns: columns, spacing: 0) {
-            ForEach(Array(dates.rotatedWeekdays.enumerated()), id: \.offset) { index, symbol in
+        let symbols = dates.rotatedWeekdays
+        return HStack(spacing: OrgendaSpacing.compactInset) {
+            ForEach(0..<symbols.count, id: \.self) { index in
                 let weekday = (calendar.firstWeekday - 1 + index) % 7 + 1
-                Text(symbol.uppercased())
+                Text(symbols[index].uppercased())
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -332,10 +332,7 @@ struct OrgendaCalendar: View {
                 let position = min(max(origin + value.translation.height, sizing.dragPosition(for: minimumDensity)),
                                    sizing.dragPosition(for: .year))
                 if densityDragOrigin == nil { prepareResizeSnapshot() }
-                var transaction = Transaction(animation: nil)
-                transaction.isContinuous = true
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
+                OrgendaMotion.withoutAnimation(isContinuous: true) {
                     if densityDragOrigin == nil {
                         densityTransitionGeneration &+= 1
                         pendingDensityTransition = nil
@@ -384,7 +381,7 @@ struct OrgendaCalendar: View {
         if let resizeSnapshot {
             OrgendaCalendarResizeContent(
                 position: position, snapshot: resizeSnapshot,
-                selectedWeekOffset: selectedWeekOffset, sizing: sizing,
+                selectedWeekOffset: resizeSnapshot.selectedWeekOffset, sizing: sizing,
                 monthGrid: { monthGrid(for: visibleMonth, exposesAccessibility: false) },
                 yearGrid: { yearGrid(for: visibleMonth, exposesAccessibility: false) },
                 weekdayHeader: { weekdayHeader },
@@ -406,15 +403,6 @@ struct OrgendaCalendar: View {
         )
     }
 
-    private var selectedWeekOffset: CGFloat {
-        guard let monthStart = calendar.dateInterval(of: .month, for: visibleMonth)?.start,
-              let firstDate = calendar.dateInterval(of: .weekOfYear, for: monthStart)?.start,
-              let selectedWeek = calendar.dateInterval(of: .weekOfYear, for: selectedDate)?.start else { return 0 }
-        let days = calendar.dateComponents([.day], from: firstDate, to: selectedWeek).day ?? 0
-        return CGFloat(min(max(days / 7, 0), OrgendaCalendarLayout.monthRowCount - 1))
-            * (OrgendaDateLayout.dayCellHeight + OrgendaCalendarLayout.monthRowSpacing)
-    }
-
     @ViewBuilder
     private var calendarViewport: some View {
         if density == .month {
@@ -422,19 +410,16 @@ struct OrgendaCalendar: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: sizing.calendarHeight(for: .month), alignment: .top)
                 .clipped()
-                .transition(densityTransition)
         } else if density == .year {
             yearPager
                 .frame(maxWidth: .infinity)
                 .frame(height: sizing.yearHeight, alignment: .top)
                 .clipped()
-                .transition(densityTransition)
         } else {
             dayPager(isWeek: true)
                 .frame(maxWidth: .infinity)
                 .frame(height: sizing.calendarHeight(for: .week), alignment: .top)
                 .clipped()
-                .transition(densityTransition)
                 .onAppear {
                     isWeekScrollDrivenByUser = false
                     scrollToWeek(containing: selectedDate, animated: false)
@@ -585,9 +570,7 @@ struct OrgendaCalendar: View {
                 pendingDensityTransition = nil
                 settleDensity(to: nextDensity)
             } else {
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
+                OrgendaMotion.withoutAnimation {
                     pendingDensityTransition = nextDensity
                     densityDragPosition = sizing.dragPosition(for: density)
                 }
@@ -601,9 +584,7 @@ struct OrgendaCalendar: View {
             scrollToYear(containing: visibleMonth, animated: false)
         }
 
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        OrgendaMotion.withoutAnimation {
             if nextDensity == .week { visibleMonth = selectedDate }
             density = nextDensity
         }
@@ -611,9 +592,7 @@ struct OrgendaCalendar: View {
 
     private func selectMonth(_ month: Date) {
         scrollToMonth(containing: month, animated: false)
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
+        OrgendaMotion.withoutAnimation {
             selectedDate = month
         }
         setDensity(.month)
@@ -659,11 +638,6 @@ struct OrgendaCalendar: View {
 
     private var selectionAnimation: Animation {
         reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.22)
-    }
-
-    private var densityTransition: AnyTransition {
-        guard !reduceMotion else { return .opacity }
-        return .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
     }
 
     private var selectionGeometryID: String {
@@ -760,9 +734,7 @@ struct OrgendaCalendar: View {
         let offset = monthOffset(for: month)
 
         guard monthPageOffsets.contains(offset) else {
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
+            OrgendaMotion.withoutAnimation {
                 monthScrollAnchor = month
                 monthScrollPosition = 0
                 visibleMonth = month
@@ -778,9 +750,7 @@ struct OrgendaCalendar: View {
         if animated && !reduceMotion {
             withAnimation(pageAnimation, update)
         } else {
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction, update)
+            OrgendaMotion.withoutAnimation(update)
         }
     }
 
@@ -790,9 +760,7 @@ struct OrgendaCalendar: View {
         isUpdatingSelectionFromMonthScroll = true
 
         if reduceMotion {
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
+            OrgendaMotion.withoutAnimation {
                 visibleMonth = month
                 selectedDate = nextSelectedDate
             }

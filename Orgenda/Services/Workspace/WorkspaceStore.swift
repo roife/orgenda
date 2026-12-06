@@ -15,17 +15,26 @@ final class WorkspaceStore {
         didSet { rebuildDerivedCollections() }
     }
     var journalEntries: [JournalEntry] = [] {
-        didSet { searchRevision &+= 1 }
+        didSet { rebuildJournalDerivedCollections() }
     }
     /// Edits and storage deltas address documents by path; the sorted array is
     /// a lazily rebuilt projection for views.
     var documentsByPath: [String: WorkspaceDocument] = [:] {
         didSet {
-            sortedDocuments = nil
+            if !isUpdatingExistingDocumentContents {
+                sortedDocuments = nil
+                let nextPaths = documentsByPath.keys.sorted()
+                if documentPaths != nextPaths {
+                    documentPaths = nextPaths
+                }
+            }
             searchRevision &+= 1
         }
     }
+    @ObservationIgnored private var isUpdatingExistingDocumentContents = false
     @ObservationIgnored private var sortedDocuments: [WorkspaceDocument]?
+    /// Sorted document paths; only changes when files/folders are added, removed, or renamed.
+    private(set) var documentPaths: [String] = []
     var documents: [WorkspaceDocument] {
         get {
             let byPath = documentsByPath // Registers observation.
@@ -62,16 +71,26 @@ final class WorkspaceStore {
     @ObservationIgnored var isStorageForeground = false
     var externalDocumentRevisions: [String: UInt64] = [:]
 
-    // Derived collections materialized once per `items` change. Views read
-    // these O(1) snapshots instead of re-filtering and re-sorting the same
-    // arrays on every body evaluation.
+    // Derived collections materialized once per `items` / `journalEntries` change.
+    // Views read these O(1) snapshots instead of re-filtering and re-sorting
+    // on every body evaluation.
     private(set) var agendaItems: [OrgItem] = []
     private(set) var datedItems: [OrgItem] = []
     private(set) var openTodos: [OrgItem] = []
     private(set) var overdueItems: [OrgItem] = []
     private(set) var markedAgendaDays: Set<String> = []
-    /// Lazily filled per-day agenda projections; cleared on every rebuild.
+    private(set) var markedJournalDays: Set<String> = []
+    private(set) var markedCalendarDays: Set<String> = []
+    private(set) var recentJournalEntries: [JournalEntry] = []
+    private(set) var pinnedDocumentIDSet: Set<String> = []
+    /// Lazily filled per-day & per-view projections; cleared on rebuild.
     @ObservationIgnored var itemsByDayCache: [String: [OrgItem]] = [:]
+    @ObservationIgnored var journalByDayCache: [String: [JournalEntry]] = [:]
+    @ObservationIgnored var parsedRepeatersByItemID: [UUID: OrgRepeater] = [:]
+    @ObservationIgnored var statusGroupsCache: [String: [OrgItem]] = [:]
+    @ObservationIgnored var groupedTodosCache: [(String, [OrgItem])]?
+    @ObservationIgnored var groupedOverdueCache: [(Date, [OrgItem])]?
+    @ObservationIgnored var upcomingDeadlinesCache: (dayKey: String, items: [OrgItem])?
     @ObservationIgnored var itemIndicesByID: [UUID: Int] = [:]
     var operationError: String?
     var workspaceFileSessionID = UUID()
@@ -79,7 +98,9 @@ final class WorkspaceStore {
     var fileActionError: String?
     var fileUndo: WorkspaceFileUndo?
     var recentlyDeleted: [WorkspaceTrashEntry] = []
-    var pinnedDocumentIDs: [String] = []
+    var pinnedDocumentIDs: [String] = [] {
+        didSet { pinnedDocumentIDSet = Set(pinnedDocumentIDs) }
+    }
     var recentDocumentIDs: [String] = []
     var reminderStatus = String(localized: "Off")
     var reminderPermissionDenied = false
@@ -123,6 +144,29 @@ final class WorkspaceStore {
     func setDocument(_ document: WorkspaceDocument, contents: String) {
         var updated = document
         updated.contents = contents
+        let existing = documentsByPath[document.path]
+        let sameMetadata = existing != nil
+            && existing?.kind == updated.kind
+            && existing?.title == updated.title
+            && existing?.fileID == updated.fileID
+        if sameMetadata, var cached = sortedDocuments {
+            // Binary search for the existing path to update in place without O(D log D) re-sort.
+            var low = 0
+            var high = cached.count
+            while low < high {
+                let mid = (low + high) / 2
+                if cached[mid].path < updated.path { low = mid + 1 } else { high = mid }
+            }
+            if low < cached.count, cached[low].path == updated.path {
+                cached[low] = updated
+                sortedDocuments = cached
+                isUpdatingExistingDocumentContents = true
+                documentsByPath[document.path] = updated
+                isUpdatingExistingDocumentContents = false
+                storageContentGeneration &+= 1
+                return
+            }
+        }
         documentsByPath[document.path] = updated
         storageContentGeneration &+= 1
     }
@@ -133,29 +177,66 @@ final class WorkspaceStore {
     func rebuildDerivedCollections() {
         let agendaItems = items.filter { configuration.agenda.includes($0.source.file) }
         self.agendaItems = agendaItems
-        datedItems = agendaItems
-            .filter {
-                $0.agendaDate != nil
-                    && $0.isOpen
-            }
+        let nextDated = agendaItems
+            .filter { $0.agendaDate != nil && $0.isOpen }
             .sorted { $0.agendaDate! < $1.agendaDate! }
+        datedItems = nextDated
         openTodos = agendaItems
-            .filter {
-                $0.isOpen && $0.agendaDate == nil && $0.hasWorkflowState
-            }
+            .filter { $0.isOpen && $0.agendaDate == nil && $0.hasWorkflowState }
             .sorted { lhs, rhs in
                 if lhs.priority != rhs.priority { return lhs.priority.rawValue < rhs.priority.rawValue }
                 return lhs.title < rhs.title
             }
-        overdueItems = datedItems.filter(\.isOverdue)
-        markedAgendaDays = Set(datedItems.flatMap { item in
-            [item.scheduled, item.deadline, item.eventDate].compactMap { $0?.orgendaDayKey }
-        })
+        let calendar = Calendar.autoupdatingCurrent
+        let todayStart = calendar.startOfDay(for: Date())
+        overdueItems = nextDated.filter { item in
+            guard item.hasWorkflowState, let date = item.agendaDate else { return false }
+            return calendar.startOfDay(for: date) < todayStart
+        }
+        var agendaDays = Set<String>()
+        var repeaters: [UUID: OrgRepeater] = [:]
+        for item in nextDated {
+            if let scheduled = item.scheduled { agendaDays.insert(scheduled.orgendaDayKey(in: calendar)) }
+            if let deadline = item.deadline { agendaDays.insert(deadline.orgendaDayKey(in: calendar)) }
+            if let event = item.eventDate { agendaDays.insert(event.orgendaDayKey(in: calendar)) }
+            if let recurrence = item.recurrence, let repeater = OrgRepeater(recurrence) {
+                repeaters[item.id] = repeater
+            }
+        }
+        markedAgendaDays = agendaDays
+        markedCalendarDays = agendaDays.union(markedJournalDays)
+        parsedRepeatersByItemID = repeaters
         itemIndicesByID = Dictionary(
             items.enumerated().map { ($0.element.id, $0.offset) },
             uniquingKeysWith: { first, _ in first }
         )
         itemsByDayCache.removeAll()
+        statusGroupsCache.removeAll()
+        groupedTodosCache = nil
+        groupedOverdueCache = nil
+        upcomingDeadlinesCache = nil
+        searchRevision &+= 1
+    }
+
+    private func rebuildJournalDerivedCollections() {
+        let calendar = Calendar.autoupdatingCurrent
+        var days = Set<String>()
+        days.reserveCapacity(journalEntries.count)
+        // Maintain top-3 most recent entries in O(J) without sorting the full array.
+        var top3: [JournalEntry] = []
+        top3.reserveCapacity(4)
+        for entry in journalEntries {
+            days.insert(entry.date.orgendaDayKey(in: calendar))
+            if top3.count < 3 || entry.date > top3.last!.date {
+                let insertAt = top3.firstIndex { entry.date > $0.date } ?? top3.endIndex
+                top3.insert(entry, at: insertAt)
+                if top3.count > 3 { top3.removeLast() }
+            }
+        }
+        markedJournalDays = days
+        markedCalendarDays = markedAgendaDays.union(days)
+        recentJournalEntries = top3
+        journalByDayCache.removeAll()
         searchRevision &+= 1
     }
 

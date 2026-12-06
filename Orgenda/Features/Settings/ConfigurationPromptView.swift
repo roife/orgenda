@@ -104,12 +104,14 @@ struct ConfigurationPromptSection: View {
     var body: some View {
         Section("Extract from Emacs") {
             DisclosureGroup("Full conversion prompt", isExpanded: $showsPrompt) {
-                Text(ConfigurationPrompt.text(configuration: configuration))
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("configuration.promptPreview")
+                if showsPrompt {
+                    Text(ConfigurationPrompt.text(configuration: configuration))
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("configuration.promptPreview")
+                }
             }
             .accessibilityIdentifier("configuration.showPrompt")
 

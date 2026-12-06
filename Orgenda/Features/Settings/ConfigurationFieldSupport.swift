@@ -18,8 +18,8 @@ enum ConfigurationSettingsPreview {
 
     static func archive(rule: String, sourcePath: String) -> OrgArchiveDestination? {
         guard ConfigurationValidation.archiveMessage(rule) == nil else { return nil }
-        return try? OrgWorkflowOperations.archiveDestination(
-            sourcePath: sourcePath, source: "* Example\n", headingStartByte: 0, defaultLocation: rule
+        return try? OrgWorkflowOperations.resolveArchiveDestination(
+            sourcePath: sourcePath, locationTemplate: rule
         )
     }
 

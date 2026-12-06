@@ -6,6 +6,8 @@ struct OrgPreviewRow: Identifiable {
     let headingLevel: Int?
     let parentHeadingLevel: Int?
     var hasDescendants: Bool
+    var previousSiblingID: String? = nil
+    var nextSiblingID: String? = nil
 
     var id: String { node.id }
 
@@ -32,6 +34,7 @@ enum OrgPreviewOutline {
     private struct HeadingAncestor {
         let id: String
         let level: Int
+        let rowIndex: Int
     }
 
     /// Reuse paragraph grouping per heading section. Ancestor paths
@@ -50,7 +53,9 @@ enum OrgPreviewOutline {
                 parts[parts.count - 1].append(node)
             }
             var next: [String: Section] = [:]
+            next.reserveCapacity(parts.count)
             var prepared: [ParsedOrgNode] = []
+            prepared.reserveCapacity(nodes.count)
             for part in parts {
                 let first = part[0]
                 let grouped: [ParsedOrgNode]
@@ -78,51 +83,81 @@ enum OrgPreviewOutline {
         OrgPreviewParagraphs.group(presentationOrder(nodes))
     }
 
+    private struct SiblingKey: Hashable {
+        let level: Int
+        let parentID: String?
+    }
+
     private static func layout(_ nodes: [ParsedOrgNode]) -> [OrgPreviewRow] {
         var rows: [OrgPreviewRow] = []
+        rows.reserveCapacity(nodes.count)
         var ancestors: [HeadingAncestor] = []
+        var ancestorIDs: [String] = []
+        var lastSiblingIndex: [SiblingKey: Int] = [:]
 
         for node in nodes {
             if node.type == "heading" {
-                let level = headingLevel(node)
-                while ancestors.last.map({ $0.level >= level }) == true {
+                let level = max(1, node.headingLevel)
+                while let last = ancestors.last, last.level >= level {
                     ancestors.removeLast()
+                    ancestorIDs.removeLast()
                 }
+                if let parent = ancestors.last {
+                    rows[parent.rowIndex].hasDescendants = true
+                }
+                let rowIndex = rows.count
+                let siblingKey = SiblingKey(level: level, parentID: ancestors.last?.id)
+                let prevIndex = lastSiblingIndex[siblingKey]
+                let prevID = prevIndex.map { rows[$0].id }
+                if let prevIndex {
+                    rows[prevIndex].nextSiblingID = node.id
+                }
+                lastSiblingIndex[siblingKey] = rowIndex
                 rows.append(
                     OrgPreviewRow(
                         node: node,
-                        parentHeadingIDs: ancestors.map(\.id),
+                        parentHeadingIDs: ancestorIDs,
                         headingLevel: level,
                         parentHeadingLevel: ancestors.last?.level,
-                        hasDescendants: false
+                        hasDescendants: false,
+                        previousSiblingID: prevID,
+                        nextSiblingID: nil
                     )
                 )
-                ancestors.append(HeadingAncestor(id: node.id, level: level))
+                ancestors.append(HeadingAncestor(id: node.id, level: level, rowIndex: rowIndex))
+                ancestorIDs.append(node.id)
                 continue
             }
 
-            let displayNodes: [ParsedOrgNode]
-            if node.type == "list" {
-                displayNodes = node.children
-            } else {
-                displayNodes = [node]
+            if let parent = ancestors.last {
+                rows[parent.rowIndex].hasDescendants = true
             }
-
-            rows.append(contentsOf: displayNodes.map {
-                OrgPreviewRow(
-                    node: $0,
-                    parentHeadingIDs: ancestors.map(\.id),
-                    headingLevel: nil,
-                    parentHeadingLevel: ancestors.last?.level,
-                    hasDescendants: false
+            let parentLevel = ancestors.last?.level
+            if node.type == "list" {
+                for item in node.children {
+                    rows.append(
+                        OrgPreviewRow(
+                            node: item,
+                            parentHeadingIDs: ancestorIDs,
+                            headingLevel: nil,
+                            parentHeadingLevel: parentLevel,
+                            hasDescendants: false
+                        )
+                    )
+                }
+            } else {
+                rows.append(
+                    OrgPreviewRow(
+                        node: node,
+                        parentHeadingIDs: ancestorIDs,
+                        headingLevel: nil,
+                        parentHeadingLevel: parentLevel,
+                        hasDescendants: false
+                    )
                 )
-            })
+            }
         }
 
-        let parentIDs = Set(rows.flatMap(\.parentHeadingIDs))
-        for index in rows.indices where rows[index].node.type == "heading" {
-            rows[index].hasDescendants = parentIDs.contains(rows[index].id)
-        }
         return rows
     }
 
@@ -131,6 +166,7 @@ enum OrgPreviewOutline {
     /// the more prominent dates beneath them.
     private static func presentationOrder(_ nodes: [ParsedOrgNode]) -> [ParsedOrgNode] {
         var ordered: [ParsedOrgNode] = []
+        ordered.reserveCapacity(nodes.count)
         var index = nodes.startIndex
 
         while index < nodes.endIndex {
@@ -159,10 +195,5 @@ enum OrgPreviewOutline {
 
     private static func isDrawer(_ node: ParsedOrgNode) -> Bool {
         node.type == "property_drawer" || node.type == "drawer"
-    }
-
-    private static func headingLevel(_ node: ParsedOrgNode) -> Int {
-        let marker = node.child(ofType: "heading_marker")?.text ?? node.text
-        return max(1, marker.prefix { $0 == "*" }.count)
     }
 }

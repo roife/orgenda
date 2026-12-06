@@ -8,15 +8,8 @@ struct OrgPreviewImageContext {
     let documentPath: String
 }
 
-private struct OrgPreviewImageContextKey: EnvironmentKey {
-    static let defaultValue: OrgPreviewImageContext? = nil
-}
-
 extension EnvironmentValues {
-    var orgPreviewImageContext: OrgPreviewImageContext? {
-        get { self[OrgPreviewImageContextKey.self] }
-        set { self[OrgPreviewImageContextKey.self] = newValue }
-    }
+    @Entry var orgPreviewImageContext: OrgPreviewImageContext? = nil
 }
 
 /// Images occupy their own line while surrounding rich text and math retain

@@ -8,12 +8,21 @@ struct AgendaPerspectiveContent<Row: View>: View {
     let overdue: [OrgItem]
     @ViewBuilder let row: (OrgItem) -> Row
 
-    private var isEmpty: Bool {
-        groups.allSatisfy { $0.items.isEmpty } && deadlines.isEmpty && overdue.isEmpty
-    }
-
     var body: some View {
-        List {
+        var dateGroups: [OrgAgendaGroup] = []
+        var otherGroups: [OrgAgendaGroup] = []
+        var hasGroupItems = false
+        for group in groups where !group.items.isEmpty {
+            hasGroupItems = true
+            if group.isDateGroup {
+                dateGroups.append(group)
+            } else {
+                otherGroups.append(group)
+            }
+        }
+        let isEmpty = !hasGroupItems && deadlines.isEmpty && overdue.isEmpty
+
+        return List {
             if !isEmpty {
                 if option == .dashboard {
                     if !overdue.isEmpty {
@@ -25,18 +34,17 @@ struct AgendaPerspectiveContent<Row: View>: View {
                         .listRowSeparator(.hidden)
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("agenda.dashboard.dateScope")
-                    let dates = groups.filter { $0.isDateGroup && !$0.items.isEmpty }
-                    if dates.isEmpty {
+                    if dateGroups.isEmpty {
                         Text("Nothing scheduled in the next 7 days.")
                             .foregroundStyle(.secondary)
                             .listRowInsets(.horizontal, OrgendaSpacing.pageMargin)
                             .listRowSeparator(.hidden)
                     }
-                    ForEach(dates) { configuredGroup($0) }
+                    ForEach(dateGroups) { configuredGroup($0) }
                     if !deadlines.isEmpty {
                         configuredGroup(OrgAgendaGroup(title: String(localized: "Deadlines · next \(configuration.reminders.deadlineWarningDays) days"), items: deadlines))
                     }
-                    ForEach(groups.filter { !$0.isDateGroup && !$0.items.isEmpty }) { configuredGroup($0) }
+                    ForEach(otherGroups) { configuredGroup($0) }
                 } else {
                     ForEach(groups) { group in
                         Section {

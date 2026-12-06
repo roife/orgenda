@@ -3,6 +3,7 @@ import SwiftUI
 struct OrgPreviewMathBlock: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.displayScale) private var displayScale
 
     let expression: OrgMathExpression
 
@@ -12,7 +13,8 @@ struct OrgPreviewMathBlock: View {
                 expression,
                 textStyle: .body,
                 dynamicTypeSize: dynamicTypeSize,
-                colorScheme: colorScheme
+                colorScheme: colorScheme,
+                displayScale: displayScale
             ) {
                 Image(uiImage: rendered.image)
                     .accessibilityLabel(expression.original)

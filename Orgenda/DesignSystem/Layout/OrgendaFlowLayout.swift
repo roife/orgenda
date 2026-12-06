@@ -4,13 +4,50 @@ struct OrgendaFlowLayout: Layout {
     var horizontalSpacing: CGFloat = OrgendaSpacing.rowInset
     var verticalSpacing: CGFloat = OrgendaSpacing.inlineGap
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        layout(width: proposal.width, subviews: subviews).size
+    struct Cache {
+        var measuredWidth: CGFloat?
+        var subviewCount: Int = 0
+        var size: CGSize = .zero
+        var frames: [CGRect] = []
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let positions = layout(width: bounds.width, subviews: subviews).frames
-        for (subview, frame) in zip(subviews, positions) {
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(subviewCount: subviews.count)
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.measuredWidth = nil
+        cache.subviewCount = subviews.count
+        cache.frames.removeAll(keepingCapacity: true)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let proposedWidth = proposal.width.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if cache.subviewCount == subviews.count, cache.measuredWidth == proposedWidth, !cache.frames.isEmpty {
+            return cache.size
+        }
+        let computed = layout(width: proposedWidth, subviews: subviews)
+        cache.measuredWidth = proposedWidth
+        cache.subviewCount = subviews.count
+        cache.size = computed.size
+        cache.frames = computed.frames
+        return computed.size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let proposedWidth = bounds.width.isFinite ? max(0, bounds.width) : nil
+        let frames: [CGRect]
+        if cache.subviewCount == subviews.count, cache.measuredWidth == proposedWidth, cache.frames.count == subviews.count {
+            frames = cache.frames
+        } else {
+            let computed = layout(width: proposedWidth, subviews: subviews)
+            cache.measuredWidth = proposedWidth
+            cache.subviewCount = subviews.count
+            cache.size = computed.size
+            cache.frames = computed.frames
+            frames = computed.frames
+        }
+        for (subview, frame) in zip(subviews, frames) {
             subview.place(
                 at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
                 proposal: ProposedViewSize(frame.size)
@@ -18,16 +55,17 @@ struct OrgendaFlowLayout: Layout {
         }
     }
 
-    private func layout(width: CGFloat?, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
-        let proposedWidth = width.flatMap { $0.isFinite ? max(0, $0) : nil }
+    private func layout(width proposedWidth: CGFloat?, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
         let limit = proposedWidth ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var usedWidth: CGFloat = 0
         var frames: [CGRect] = []
+        frames.reserveCapacity(subviews.count)
+        let childProposal = ProposedViewSize(width: proposedWidth, height: nil)
         for subview in subviews {
-            let size = subview.sizeThatFits(ProposedViewSize(width: proposedWidth, height: nil))
+            let size = subview.sizeThatFits(childProposal)
             if x > 0, x + size.width > limit {
                 x = 0
                 y += rowHeight + verticalSpacing

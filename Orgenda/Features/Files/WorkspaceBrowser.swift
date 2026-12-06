@@ -26,7 +26,8 @@ struct WorkspaceFolderView: View {
     }
 
     private var folderList: some View {
-        List(children) { document in
+        let folderChildren = children
+        return List(folderChildren) { document in
             WorkspaceBrowserRow(store: store, document: document, showsPath: true) {
                 if let onOpenDocument { onOpenDocument(document.path) }
                 else { openedDocument = document }
@@ -34,12 +35,12 @@ struct WorkspaceFolderView: View {
             .listRowInsets(.horizontal, OrgendaSpacing.pageMargin)
         }
         .dragContainer(for: WorkspaceFileTransfer.self) { (path: String) -> [WorkspaceFileTransfer] in
-            return store.documents.first { $0.path == path }.map { [store.fileTransfer($0)] } ?? []
+            return store.documentsByPath[path].map { [store.fileTransfer($0)] } ?? []
         }
         .listStyle(.plain)
         .contentMargins(.horizontal, 0, for: .scrollContent)
         .overlay {
-            if children.isEmpty {
+            if folderChildren.isEmpty {
                 ContentUnavailableView("This folder is empty", systemImage: "folder",
                     description: Text("Files in this folder will appear here."))
                     .orgendaEmptyState()
@@ -54,7 +55,7 @@ struct WorkspaceFolderView: View {
 
     @ViewBuilder
     private func destination(_ path: String) -> some View {
-        if let document = store.documents.first(where: { $0.path == path }), document.kind == .folder {
+        if let document = store.documentsByPath[path], document.kind == .folder {
             WorkspaceFolderView(store: store, folder: document)
         } else {
             OrgDocumentView(store: store, path: path)
@@ -104,9 +105,20 @@ struct WorkspaceFileRow: View {
     private var detail: String {
         if showsPath { return document.path }
         if document.kind == .folder { return String(localized: "Folder") }
-        let count = headingCount
-            ?? document.contents.split(separator: "\n").filter { $0.hasPrefix("*") }.count
+        let count = headingCount ?? Self.countHeadingLines(in: document.contents)
         return String(localized: "\(count) headings")
+    }
+
+    private static func countHeadingLines(in contents: String) -> Int {
+        var count = 0
+        var atLineStart = true
+        for byte in contents.utf8 {
+            if atLineStart && byte == 42 { // '*'
+                count += 1
+            }
+            atLineStart = (byte == 10) // '\n'
+        }
+        return count
     }
 }
 

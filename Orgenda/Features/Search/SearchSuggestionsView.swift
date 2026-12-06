@@ -40,7 +40,7 @@ struct SearchSuggestionsView: View {
             }
 
             if scope == .all || scope == .journal {
-                let entries = store.journalEntries.sorted { $0.date > $1.date }.prefix(3)
+                let entries = store.recentJournalEntries
                 if !entries.isEmpty {
                     Section {
                         ForEach(entries) { entry in

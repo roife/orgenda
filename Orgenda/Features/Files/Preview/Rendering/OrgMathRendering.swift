@@ -25,12 +25,13 @@ enum OrgMathRendering {
         _ expression: OrgMathExpression,
         textStyle: UIFont.TextStyle,
         dynamicTypeSize: DynamicTypeSize,
-        colorScheme: ColorScheme
+        colorScheme: ColorScheme,
+        displayScale: CGFloat
     ) -> OrgMathCacheEntry? {
         let fontSize = OrgPreviewFontMetrics.pointSize(for: textStyle, dynamicTypeSize: dynamicTypeSize)
-        let scale = UIScreen.main.scale
+        let scale = max(1, displayScale)
         let latex = expression.latex
-        let key = "\(expression.mode.rawValue)\u{0}\(colorScheme == .dark ? "dark" : "light")\u{0}\(fontSize)\u{0}\(scale)\u{0}\(latex)" as NSString
+        let key = "\(expression.mode.rawValue)\u{0}\(colorScheme == .dark ? "d" : "l")\u{0}\(fontSize)\u{0}\(scale)\u{0}\(latex)" as NSString
         if let cached = cache.object(forKey: key) { return cached }
 
         let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)

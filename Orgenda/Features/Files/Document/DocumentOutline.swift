@@ -11,7 +11,16 @@ struct DocumentOutlineNode: Identifiable {
     var deadline: Date? = nil
 
     var subtreeCount: Int { 1 + children.reduce(0) { $0 + $1.subtreeCount } }
-    var flattened: [DocumentOutlineNode] { [self] + children.flatMap(\.flattened) }
+    var flattened: [DocumentOutlineNode] {
+        var result: [DocumentOutlineNode] = []
+        appendFlattened(to: &result)
+        return result
+    }
+
+    private func appendFlattened(to result: inout [DocumentOutlineNode]) {
+        result.append(self)
+        for child in children { child.appendFlattened(to: &result) }
+    }
 
     static func tree(from nodes: [ParsedOrgNode], items: [OrgItem]) -> [DocumentOutlineNode] {
         // The index only stores headings that carry a workflow state, a planning
@@ -26,10 +35,7 @@ struct DocumentOutlineNode: Identifiable {
 
             while index < headings.count {
                 let heading = headings[index]
-                let marker = heading.children
-                    .first { $0.type == "heading_marker" }?
-                    .text ?? heading.text
-                let level = max(1, marker.prefix { $0 == "*" }.count)
+                let level = max(1, heading.headingLevel)
                 guard level > parentLevel else { break }
 
                 index += 1
@@ -79,35 +85,72 @@ struct DocumentOutlineFilter: Equatable {
     mutating func reset() { self = DocumentOutlineFilter() }
 
     func matches(_ node: DocumentOutlineNode) -> Bool {
-        matchesState(node) && matches(node.scheduled, from: scheduledFrom, to: scheduledTo)
-            && matches(node.deadline, from: deadlineFrom, to: deadlineTo)
+        let bounds = ResolvedBounds(filter: self)
+        return matches(node, bounds: bounds)
     }
 
     func apply(to nodes: [DocumentOutlineNode]) -> [DocumentOutlineNode] {
         guard isActive else { return nodes }
-        return nodes.compactMap { node in
-            var node = node
-            node.children = apply(to: node.children)
-            guard matches(node) || !node.children.isEmpty else { return nil }
-            return node
-        }
+        let bounds = ResolvedBounds(filter: self)
+        return apply(to: nodes, bounds: bounds)
     }
 
     func matchCount(in nodes: [DocumentOutlineNode]) -> Int {
         guard isActive else { return nodes.reduce(0) { $0 + $1.subtreeCount } }
-        return nodes.flatMap(\.flattened).filter(matches).count
+        let bounds = ResolvedBounds(filter: self)
+        var count = 0
+        func visit(_ list: [DocumentOutlineNode]) {
+            for node in list {
+                if matches(node, bounds: bounds) { count += 1 }
+                visit(node.children)
+            }
+        }
+        visit(nodes)
+        return count
+    }
+
+    private struct ResolvedBounds {
+        let calendar: Calendar
+        let scheduledFrom: Date?
+        let scheduledTo: Date?
+        let deadlineFrom: Date?
+        let deadlineTo: Date?
+
+        init(filter: DocumentOutlineFilter) {
+            let calendar = Calendar.autoupdatingCurrent
+            self.calendar = calendar
+            scheduledFrom = filter.scheduledFrom.map { calendar.startOfDay(for: $0) }
+            scheduledTo = filter.scheduledTo.map { calendar.startOfDay(for: $0) }
+            deadlineFrom = filter.deadlineFrom.map { calendar.startOfDay(for: $0) }
+            deadlineTo = filter.deadlineTo.map { calendar.startOfDay(for: $0) }
+        }
+    }
+
+    private func apply(to nodes: [DocumentOutlineNode], bounds: ResolvedBounds) -> [DocumentOutlineNode] {
+        nodes.compactMap { node in
+            var node = node
+            node.children = apply(to: node.children, bounds: bounds)
+            guard matches(node, bounds: bounds) || !node.children.isEmpty else { return nil }
+            return node
+        }
+    }
+
+    private func matches(_ node: DocumentOutlineNode, bounds: ResolvedBounds) -> Bool {
+        matchesState(node)
+            && matches(node.scheduled, from: bounds.scheduledFrom, to: bounds.scheduledTo, calendar: bounds.calendar)
+            && matches(node.deadline, from: bounds.deadlineFrom, to: bounds.deadlineTo, calendar: bounds.calendar)
     }
 
     private func matchesState(_ node: DocumentOutlineNode) -> Bool {
         states.isEmpty || node.state.map { states.contains($0.rawValue) } == true
     }
 
-    private func matches(_ date: Date?, from: Date?, to: Date?) -> Bool {
+    private func matches(_ date: Date?, from: Date?, to: Date?, calendar: Calendar) -> Bool {
         guard from != nil || to != nil else { return true }
         guard let date else { return false }
-        let day = date.startOfDay
-        if let from, day < from.startOfDay { return false }
-        if let to, day > to.startOfDay { return false }
+        let day = calendar.startOfDay(for: date)
+        if let from, day < from { return false }
+        if let to, day > to { return false }
         return true
     }
 }
@@ -124,6 +167,9 @@ struct DocumentOutlineSheet: View {
     @State private var pendingMove: OrgHeadingMove?
     @State private var moveError: String?
     @State private var interactionFeedback = 0
+    @State private var cachedNodes: [DocumentOutlineNode] = []
+    @State private var cachedFilteredNodes: [DocumentOutlineNode] = []
+    @State private var cachedMatchCount: Int = 0
 
     let store: WorkspaceStore
     let path: String
@@ -134,14 +180,14 @@ struct DocumentOutlineSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if nodes.isEmpty {
+                if cachedNodes.isEmpty {
                     ContentUnavailableView(
                         "No headings",
                         systemImage: "list.bullet",
                         description: Text("This document does not contain an Org heading.")
                     )
                     .orgendaEmptyState()
-                } else if filteredNodes.isEmpty {
+                } else if cachedFilteredNodes.isEmpty {
                     ContentUnavailableView {
                         Label("No matching headings", systemImage: "line.3.horizontal.decrease.circle")
                     } description: {
@@ -179,18 +225,23 @@ struct DocumentOutlineSheet: View {
         }
         .accessibilityIdentifier("org.document.outline.sheet")
         .sensoryFeedback(.selection, trigger: interactionFeedback)
-        .onChange(of: store.parsedDocuments[path]) { previous, document in
+        .onChange(of: store.parsedDocuments[path], initial: true) { previous, document in
             if let previous, let document {
                 expandedHeadingIDs = OrgHeadingContinuity.remap(
                     expandedHeadingIDs, from: previous, to: document, move: pendingMove
                 )
-            } else {
+            } else if document == nil {
                 expandedHeadingIDs.removeAll()
             }
             pendingMove = nil
             endDrag()
+            rebuildOutlineCache()
         }
-        .onChange(of: filter) { _, _ in endDrag() }
+        .onChange(of: store.items) { _, _ in rebuildOutlineCache() }
+        .onChange(of: filter) { _, _ in
+            endDrag()
+            rebuildFilteredCache()
+        }
         .onDisappear { endDrag() }
         .alert("Could not move heading", item: $moveError) { _ in
             Button("OK", role: .cancel) { moveError = nil }
@@ -199,19 +250,23 @@ struct DocumentOutlineSheet: View {
         }
     }
 
-    private var nodes: [DocumentOutlineNode] {
-        store.parsedDocuments[path].map {
+    private func rebuildOutlineCache() {
+        cachedNodes = store.parsedDocuments[path].map {
             DocumentOutlineNode.tree(from: $0.root.children, items: store.items.filter { $0.source.file == path })
         } ?? []
+        rebuildFilteredCache()
     }
 
-    private var filteredNodes: [DocumentOutlineNode] { filter.apply(to: nodes) }
+    private func rebuildFilteredCache() {
+        cachedFilteredNodes = filter.apply(to: cachedNodes)
+        cachedMatchCount = filter.isActive ? filter.matchCount(in: cachedNodes) : 0
+    }
 
     private var outline: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if filter.isActive { filterSummary }
-                ForEach(filteredNodes) { node in
+                ForEach(cachedFilteredNodes) { node in
                     DocumentOutlineBranch(
                         node: node, expandedHeadingIDs: $expandedHeadingIDs,
                         isFiltering: filter.isActive, isEditing: isEditing,
@@ -231,7 +286,7 @@ struct DocumentOutlineSheet: View {
     private func beginDrag(_ headingID: String) -> String? {
         guard pendingMove == nil, let document = store.parsedDocuments[path],
               document.root.children.contains(where: { $0.type == "heading" && $0.id == headingID }),
-              let source = store.documents.first(where: { $0.path == path })?.contents,
+              let source = store.documentsByPath[path]?.contents,
               source.utf8.elementsEqual(document.root.text.utf8) else { return nil }
         let token = UUID().uuidString
         headingDrag = OrgHeadingDrag(token: token, headingID: headingID, document: document)
@@ -266,7 +321,7 @@ struct DocumentOutlineSheet: View {
         // Wait for the new tree before exposing a byte offset to the editor.
         guard pendingMove == nil, headingDrag == nil,
               let document = store.parsedDocuments[path],
-              let source = store.documents.first(where: { $0.path == path })?.contents,
+              let source = store.documentsByPath[path]?.contents,
               source.utf8.elementsEqual(document.root.text.utf8) else { return }
         onSelect(node)
         dismiss()
@@ -274,7 +329,7 @@ struct DocumentOutlineSheet: View {
 
     private var filterSummary: some View {
         HStack(spacing: OrgendaSpacing.contentInset) {
-            Label("\(filter.matchCount(in: nodes)) matching", systemImage: "line.3.horizontal.decrease.circle.fill")
+            Label("\(cachedMatchCount) matching", systemImage: "line.3.horizontal.decrease.circle.fill")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
             Spacer(minLength: OrgendaSpacing.rowInset)
